@@ -17,63 +17,73 @@ import { gameTx, prisma } from "../lib/prisma";
 import { scheduleGameJob } from "../lib/queues";
 import { authenticate } from "../plugins/auth";
 import { queueBuild, cancelBuild, applyCancelBuildJobs } from "../services/construction";
-import { GameError, settleResources, usedPopulation } from "../services/economy";
+import { GameError, peekVillage, usedPopulation } from "../services/economy";
 import { queueTrain } from "../services/training";
 import { mintCoin } from "../services/conquest";
 import { onTutorialEvent } from "../services/tutorial";
 import { parse, sendError } from "./helpers";
 
+/**
+ * Read-only view: no transaction, no row lock, no writes. Views used to run
+ * settleResources (FOR UPDATE + UPDATE) which made every poll a write that
+ * contended with battle resolution — and let strangers grief-lock a village
+ * by spamming its URL. Ownership is checked before any heavier reads.
+ */
 async function villageView(villageId: string, playerId: string) {
-  return gameTx(async (tx) => {
-    const village = await settleResources(villageId, tx);
-    if (village.playerId !== playerId) throw new GameError("FORBIDDEN", "Not your village");
-    const [buildQueue, trainQueue, units, commandsOut, commandsIn, returning, used] =
-      await Promise.all([
-        tx.buildQueueItem.findMany({ where: { villageId }, orderBy: { completesAt: "asc" } }),
-        tx.trainQueueItem.findMany({ where: { villageId }, orderBy: { completesAt: "asc" } }),
-        tx.villageUnit.findMany({
-          where: { villageId },
-          include: { supportFromVillage: { select: { id: true, name: true, playerId: true } } },
-        }),
-        tx.command.findMany({
-          where: { originVillageId: villageId, status: "MARCHING", kind: { not: "RETURN" } },
-          include: { units: true, targetVillage: { select: { id: true, name: true, x: true, y: true } } },
-        }),
-        tx.command.findMany({
-          // incoming hostiles are always visible in v1 (Doc 01 §6.4); composition never included
-          where: { targetVillageId: villageId, status: "MARCHING", kind: { in: ["ATTACK", "SUPPORT"] } },
-          select: {
-            id: true, kind: true, arrivesAt: true,
-            originVillage: { select: { id: true, name: true, x: true, y: true, player: { select: { name: true } } } },
-          },
-        }),
-        tx.command.findMany({
-          where: { targetVillageId: villageId, status: "MARCHING", kind: "RETURN" },
-          include: { units: true },
-        }),
-        usedPopulation(villageId, tx),
-      ]);
-    return {
-      ...village,
-      wood: Math.floor(village.wood),
-      clay: Math.floor(village.clay),
-      iron: Math.floor(village.iron),
-      capacity: warehouseCapacity(village.buildings.WAREHOUSE),
-      popUsed: used,
-      popCap: farmCapacity(village.buildings.FARM),
-      rates: {
-        wood: productionPerHour(village.buildings.TIMBER, village.worldSpeed),
-        clay: productionPerHour(village.buildings.CLAY, village.worldSpeed),
-        iron: productionPerHour(village.buildings.IRON, village.worldSpeed),
-      },
-      buildQueue,
-      trainQueue,
-      units,
-      commandsOut,
-      commandsIn,
-      returning,
-    };
+  const owner = await prisma.village.findUnique({
+    where: { id: villageId },
+    select: { playerId: true },
   });
+  if (!owner || owner.playerId !== playerId) {
+    throw new GameError("FORBIDDEN", "Not your village");
+  }
+  const [village, buildQueue, trainQueue, units, commandsOut, commandsIn, returning, used] =
+    await Promise.all([
+      peekVillage(villageId, prisma),
+      prisma.buildQueueItem.findMany({ where: { villageId }, orderBy: { completesAt: "asc" } }),
+      prisma.trainQueueItem.findMany({ where: { villageId }, orderBy: { completesAt: "asc" } }),
+      prisma.villageUnit.findMany({
+        where: { villageId },
+        include: { supportFromVillage: { select: { id: true, name: true, playerId: true } } },
+      }),
+      prisma.command.findMany({
+        where: { originVillageId: villageId, status: "MARCHING", kind: { not: "RETURN" } },
+        include: { units: true, targetVillage: { select: { id: true, name: true, x: true, y: true } } },
+      }),
+      prisma.command.findMany({
+        // incoming hostiles are always visible in v1 (Doc 01 §6.4); composition never included
+        where: { targetVillageId: villageId, status: "MARCHING", kind: { in: ["ATTACK", "SUPPORT"] } },
+        select: {
+          id: true, kind: true, arrivesAt: true,
+          originVillage: { select: { id: true, name: true, x: true, y: true, player: { select: { name: true } } } },
+        },
+      }),
+      prisma.command.findMany({
+        where: { targetVillageId: villageId, status: "MARCHING", kind: "RETURN" },
+        include: { units: true },
+      }),
+      usedPopulation(villageId, prisma),
+    ]);
+  return {
+    ...village,
+    wood: Math.floor(village.wood),
+    clay: Math.floor(village.clay),
+    iron: Math.floor(village.iron),
+    capacity: warehouseCapacity(village.buildings.WAREHOUSE),
+    popUsed: used,
+    popCap: farmCapacity(village.buildings.FARM),
+    rates: {
+      wood: productionPerHour(village.buildings.TIMBER, village.worldSpeed),
+      clay: productionPerHour(village.buildings.CLAY, village.worldSpeed),
+      iron: productionPerHour(village.buildings.IRON, village.worldSpeed),
+    },
+    buildQueue,
+    trainQueue,
+    units,
+    commandsOut,
+    commandsIn,
+    returning,
+  };
 }
 
 export function villageRoutes(app: FastifyInstance) {
@@ -176,7 +186,7 @@ export function villageRoutes(app: FastifyInstance) {
         if (!village || village.playerId !== req.playerId) {
           throw new GameError("FORBIDDEN", "Not your village");
         }
-        const r = await queueTrain(req.params.id, body.unitType, body.count, tx);
+        const r = await queueTrain(req.params.id, body.unitType, body.count, tx, req.playerId);
         await onTutorialEvent(
           req.playerId,
           req.params.id,

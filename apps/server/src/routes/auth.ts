@@ -13,9 +13,15 @@ const tokenPair = (userId: string, role: string) => ({
   refreshToken: signRefreshToken(userId),
 });
 
+// verified against on unknown-email logins so response time doesn't reveal
+// whether an email exists
+const dummyHash = argon2.hash("dummy-password-for-constant-time");
+
 export function authRoutes(app: FastifyInstance) {
   // Register → create account, spawn village, return JWT pair (Doc 01 §7.1)
-  app.post("/auth/register", async (req, reply) => {
+  app.post("/auth/register", {
+    config: { rateLimit: { max: 5, timeWindow: "1 minute" } },
+  }, async (req, reply) => {
     try {
       const body = parse(registerSchema, req.body);
       const existing = await prisma.user.findUnique({ where: { email: body.email.toLowerCase() } });
@@ -63,14 +69,23 @@ export function authRoutes(app: FastifyInstance) {
           return { user, player, village };
         });
       // two simultaneous registrations can race for the same spawn tile
-      // (@@unique([worldId, x, y])) — retry once with a fresh roll
+      // (@@unique([worldId, x, y])) — retry with a fresh roll. P2002 on the
+      // email/name uniques is deterministic: map it instead of re-rolling.
       let result: Awaited<ReturnType<typeof register>>;
-      try {
-        result = await register();
-      } catch (err) {
-        const unique = (err as { code?: string }).code === "P2002";
-        if (!unique) throw err;
-        result = await register();
+      for (let attempt = 0; ; attempt++) {
+        try {
+          result = await register();
+          break;
+        } catch (err) {
+          const e = err as { code?: string; meta?: { target?: unknown } };
+          if (e.code === "P2002") {
+            const target = Array.isArray(e.meta?.target) ? e.meta.target.join(",") : String(e.meta?.target ?? "");
+            if (target.includes("email")) throw new GameError("EMAIL_TAKEN", "Email already registered");
+            if (target.includes("name")) throw new GameError("NAME_TAKEN", "Player name already taken");
+            if (attempt < 2) continue; // spawn-tile collision
+          }
+          throw err;
+        }
       }
 
       await prisma.user.update({
@@ -90,11 +105,17 @@ export function authRoutes(app: FastifyInstance) {
     }
   });
 
-  app.post("/auth/login", async (req, reply) => {
+  app.post("/auth/login", {
+    config: { rateLimit: { max: 15, timeWindow: "1 minute" } },
+  }, async (req, reply) => {
     try {
       const body = parse(loginSchema, req.body);
       const user = await prisma.user.findUnique({ where: { email: body.email.toLowerCase() } });
-      if (!user || !(await argon2.verify(user.passwordHash, body.password))) {
+      if (!user) {
+        await argon2.verify(await dummyHash, body.password).catch(() => undefined);
+        return reply.code(401).send({ code: "BAD_CREDENTIALS", message: "Invalid email or password" });
+      }
+      if (!(await argon2.verify(user.passwordHash, body.password))) {
         return reply.code(401).send({ code: "BAD_CREDENTIALS", message: "Invalid email or password" });
       }
       if (user.bannedAt) {
@@ -106,7 +127,9 @@ export function authRoutes(app: FastifyInstance) {
     }
   });
 
-  app.post("/auth/refresh", async (req, reply) => {
+  app.post("/auth/refresh", {
+    config: { rateLimit: { max: 60, timeWindow: "1 minute" } },
+  }, async (req, reply) => {
     try {
       const body = parse(refreshSchema, req.body);
       const payload = verifyRefreshToken(body.refreshToken);

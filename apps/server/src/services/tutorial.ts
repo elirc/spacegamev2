@@ -51,7 +51,13 @@ export async function onTutorialEvent(
       (nextStep === 5 && event.kind === "command" && event.commandKind === "ATTACK" && event.targetIsBarbarian);
     if (!matches) return null;
 
-    await tx.player.update({ where: { id: playerId }, data: { tutorialStep: nextStep } });
+    // atomic claim: two qualifying events from two villages (different row
+    // locks) must not both advance the same step and double-pay the reward
+    const claimed = await tx.player.updateMany({
+      where: { id: playerId, tutorialStep: player.tutorialStep },
+      data: { tutorialStep: nextStep },
+    });
+    if (claimed.count === 0) return null;
 
     switch (nextStep) {
       case 1:

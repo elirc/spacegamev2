@@ -208,7 +208,14 @@ export async function acceptOffer(
     throw new GameError("BAD_TARGET", "You cannot accept your own offer");
   }
 
-  const acceptor = await settleResources(params.villageId, tx);
+  // Lock both villages in canonical id order: two players accepting each
+  // other's offers simultaneously would otherwise lock (A,B) vs (B,A) and
+  // deadlock (AB-BA).
+  const [firstId, secondId] = [params.villageId, offer.villageId].sort();
+  const first = await settleResources(firstId, tx);
+  const second = await settleResources(secondId, tx);
+  const acceptor = params.villageId === firstId ? first : second;
+  const offerer = params.villageId === firstId ? second : first;
   if (acceptor.playerId !== params.playerId) throw new GameError("FORBIDDEN", "Not your village");
   if (acceptor.worldId !== offer.worldId) throw new GameError("BAD_TARGET", "Wrong world");
   requireMarket(acceptor);
@@ -239,7 +246,6 @@ export async function acceptOffer(
   // Deliberately NOT gated on the offerer's free merchants: the goods must
   // ship once accepted; an overcommit just blocks the offerer's NEW trades
   // until these merchants return.
-  const offerer = await settleResources(offer.villageId, tx);
   const offerTotal = offer.offerWood + offer.offerClay + offer.offerIron;
   const goods = await createShipment(tx, {
     from: offerer,

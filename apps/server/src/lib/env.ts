@@ -16,6 +16,10 @@ export const env = {
   WORLD_NAME: req("WORLD_NAME", "World 1"),
   WORLD_SPEED: parseFloat(req("WORLD_SPEED", "1.0")),
   WORLD_SIZE: parseInt(req("WORLD_SIZE", "500"), 10),
+  // Game-timer worker parallelism. Per-village ordering is enforced by the
+  // due-list + atomic claims + row locks (see workers/handlers.ts), so values
+  // > 1 are safe; raise the Prisma pool (?connection_limit=) alongside it.
+  WORKER_CONCURRENCY: Math.max(1, parseInt(req("WORKER_CONCURRENCY", "4"), 10) || 1),
   NODE_ENV: process.env.NODE_ENV ?? "development",
 };
 

@@ -18,6 +18,7 @@ export async function queueTrain(
   unitType: UnitType,
   count: number,
   tx: Tx,
+  requesterId?: string,
 ) {
   const stats = UNITS[unitType];
   if (!stats) throw new GameError("BAD_UNIT", "Unknown unit type");
@@ -25,6 +26,11 @@ export async function queueTrain(
 
   const village = await settleResources(villageId, tx);
   if (!village.playerId) throw new GameError("FORBIDDEN", "Barbarian village");
+  // Re-check ownership under the row lock — the pre-lock route check can race
+  // a conquest committing in between.
+  if (requesterId && village.playerId !== requesterId) {
+    throw new GameError("FORBIDDEN", "Not your village");
+  }
 
   if (village.buildings.BARRACKS < 1) {
     throw new GameError("REQUIREMENTS_UNMET", "Build a Barracks first");
@@ -38,6 +44,11 @@ export async function queueTrain(
     if (village.buildings.ACADEMY < 1) {
       throw new GameError("REQUIREMENTS_UNMET", "Requires an Academy");
     }
+    // The living-noble count spans ALL of the player's villages, but this tx
+    // only holds one village's row lock — two concurrent trains from two
+    // villages would both pass the cap. Serialize on the player row.
+    // Lock order everywhere is village → player, so this cannot deadlock.
+    await tx.$queryRaw`SELECT id FROM "Player" WHERE id = ${village.playerId} FOR UPDATE`;
     const player = await tx.player.findUniqueOrThrow({
       where: { id: village.playerId },
       select: { id: true, coinsMinted: true },

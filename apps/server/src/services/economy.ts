@@ -51,6 +51,47 @@ const buildingLevels = (
   return levels;
 };
 
+interface VillageRow {
+  id: string; worldId: string; playerId: string | null; name: string;
+  x: number; y: number; points: number; loyalty: number;
+  loyaltyUpdatedAt: Date; wood: number; clay: number; iron: number;
+  resourcesUpdatedAt: Date;
+}
+
+/** Pure settlement math shared by the locked (write) and peek (read) paths. */
+function computeSettlement(
+  village: VillageRow,
+  worldSpeed: number,
+  levels: Record<BuildingType, number>,
+) {
+  const at = now();
+  const hours = hoursBetween(village.resourcesUpdatedAt, at);
+  const cap = warehouseCapacity(levels.WAREHOUSE);
+  const wood = settleResourceValue(village.wood, productionPerHour(levels.TIMBER, worldSpeed), hours, cap);
+  const clay = settleResourceValue(village.clay, productionPerHour(levels.CLAY, worldSpeed), hours, cap);
+  const iron = settleResourceValue(village.iron, productionPerHour(levels.IRON, worldSpeed), hours, cap);
+
+  const loyaltyHours = hoursBetween(village.loyaltyUpdatedAt, at);
+  // Loyalty is an Int (0–100) but regenerates fractionally (+1/hr × speed).
+  // Only advance the anchor by the whole points actually credited — resetting
+  // it to `now` on every settle would discard sub-hour progress and freeze
+  // regen on any village that gets read more than once an hour.
+  const regenPerHour = LOYALTY_REGEN_PER_HOUR * worldSpeed;
+  let loyalty = village.loyalty;
+  let loyaltyAnchor = village.loyaltyUpdatedAt;
+  if (village.loyalty >= MAX_LOYALTY || regenPerHour <= 0) {
+    loyaltyAnchor = at;
+  } else {
+    loyalty = Math.floor(settleLoyaltyValue(village.loyalty, loyaltyHours, worldSpeed));
+    const gained = loyalty - village.loyalty;
+    loyaltyAnchor =
+      loyalty >= MAX_LOYALTY
+        ? at
+        : new Date(village.loyaltyUpdatedAt.getTime() + (gained / regenPerHour) * 3_600_000);
+  }
+  return { at, wood, clay, iron, loyalty, loyaltyAnchor };
+}
+
 /**
  * THE single settlement helper (Doc 01 §6.2 / §10.1). Must be called inside a
  * transaction. Row-locks the village (SELECT ... FOR UPDATE), lazily settles
@@ -76,36 +117,14 @@ export async function settleResources(villageId: string, tx: Tx): Promise<Settle
     tx.building.findMany({ where: { villageId }, select: { type: true, level: true } }),
   ]);
   const levels = buildingLevels(buildings);
-
-  const at = now();
-  const hours = hoursBetween(village.resourcesUpdatedAt, at);
-  const cap = warehouseCapacity(levels.WAREHOUSE);
-  const wood = settleResourceValue(village.wood, productionPerHour(levels.TIMBER, world.speed), hours, cap);
-  const clay = settleResourceValue(village.clay, productionPerHour(levels.CLAY, world.speed), hours, cap);
-  const iron = settleResourceValue(village.iron, productionPerHour(levels.IRON, world.speed), hours, cap);
-
-  const loyaltyHours = hoursBetween(village.loyaltyUpdatedAt, at);
-  // Loyalty is an Int (0–100) but regenerates fractionally (+1/hr × speed).
-  // Only advance the anchor by the whole points actually credited — resetting
-  // it to `now` on every settle would discard sub-hour progress and freeze
-  // regen on any village that gets read more than once an hour.
-  const regenPerHour = LOYALTY_REGEN_PER_HOUR * world.speed;
-  let loyalty = village.loyalty;
-  let loyaltyAnchor = village.loyaltyUpdatedAt;
-  if (village.loyalty >= MAX_LOYALTY || regenPerHour <= 0) {
-    loyaltyAnchor = at;
-  } else {
-    loyalty = Math.floor(settleLoyaltyValue(village.loyalty, loyaltyHours, world.speed));
-    const gained = loyalty - village.loyalty;
-    loyaltyAnchor =
-      loyalty >= MAX_LOYALTY
-        ? at
-        : new Date(village.loyaltyUpdatedAt.getTime() + (gained / regenPerHour) * 3_600_000);
-  }
+  const s = computeSettlement(village, world.speed, levels);
 
   await tx.village.update({
     where: { id: villageId },
-    data: { wood, clay, iron, resourcesUpdatedAt: at, loyalty, loyaltyUpdatedAt: loyaltyAnchor },
+    data: {
+      wood: s.wood, clay: s.clay, iron: s.iron, resourcesUpdatedAt: s.at,
+      loyalty: s.loyalty, loyaltyUpdatedAt: s.loyaltyAnchor,
+    },
   });
 
   return {
@@ -116,11 +135,53 @@ export async function settleResources(villageId: string, tx: Tx): Promise<Settle
     x: village.x,
     y: village.y,
     points: village.points,
-    loyalty,
-    wood,
-    clay,
-    iron,
-    resourcesUpdatedAt: at,
+    loyalty: s.loyalty,
+    wood: s.wood,
+    clay: s.clay,
+    iron: s.iron,
+    resourcesUpdatedAt: s.at,
+    worldSpeed: world.speed,
+    buildings: levels,
+  };
+}
+
+/**
+ * Read-only settlement for views: same math as settleResources but no row
+ * lock and no write. GET endpoints must use this — polling thousands of
+ * players through the FOR UPDATE path turns every read into a write
+ * transaction that contends with battle resolution (and lets strangers
+ * grief-lock a village by spamming its view). The stored anchors are only
+ * advanced by real mutations, which always go through settleResources.
+ */
+export async function peekVillage(villageId: string, db: Tx): Promise<SettledVillage> {
+  const village = await db.village.findUnique({
+    where: { id: villageId },
+    select: {
+      id: true, worldId: true, playerId: true, name: true, x: true, y: true,
+      points: true, loyalty: true, loyaltyUpdatedAt: true,
+      wood: true, clay: true, iron: true, resourcesUpdatedAt: true,
+    },
+  });
+  if (!village) throw new GameError("VILLAGE_NOT_FOUND", "Village not found");
+  const [world, buildings] = await Promise.all([
+    db.world.findUniqueOrThrow({ where: { id: village.worldId }, select: { speed: true } }),
+    db.building.findMany({ where: { villageId }, select: { type: true, level: true } }),
+  ]);
+  const levels = buildingLevels(buildings);
+  const s = computeSettlement(village, world.speed, levels);
+  return {
+    id: village.id,
+    worldId: village.worldId,
+    playerId: village.playerId,
+    name: village.name,
+    x: village.x,
+    y: village.y,
+    points: village.points,
+    loyalty: s.loyalty,
+    wood: s.wood,
+    clay: s.clay,
+    iron: s.iron,
+    resourcesUpdatedAt: s.at,
     worldSpeed: world.speed,
     buildings: levels,
   };

@@ -6,6 +6,7 @@ import {
   shareAttacksSchema,
 } from "@warband/shared";
 import { gameTx, prisma } from "../lib/prisma";
+import { disconnectPlayerSockets } from "../lib/socket";
 import { authenticate } from "../plugins/auth";
 import { countLivingNobles } from "../services/conquest";
 import { isProtected } from "../services/worldgen";
@@ -164,7 +165,7 @@ export function miscRoutes(app: FastifyInstance) {
         where: { id: req.playerId },
         select: { worldId: true },
       });
-      const offset = query.cursor ? parseInt(query.cursor, 10) || 0 : 0;
+      const offset = Math.max(0, query.cursor ? parseInt(query.cursor, 10) || 0 : 0);
       if (query.type === "players") {
         const players = await prisma.player.findMany({
           where: { worldId: me.worldId },
@@ -251,6 +252,8 @@ export function miscRoutes(app: FastifyInstance) {
           },
         });
       });
+      // the handshake now rejects this user — drop any live sockets too
+      disconnectPlayerSockets(req.playerId);
       return reply.send({ ok: true });
     } catch (err) {
       return sendError(reply, err);

@@ -5,6 +5,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { api } from "./client";
+import { reconnectSocket } from "../socket";
 import type {
   BuildOption,
   EventRow,
@@ -49,11 +50,13 @@ export const useBuildOptions = (id: string | null) =>
   });
 
 const invalidateVillage = (qc: ReturnType<typeof useQueryClient>, villageId?: string) => {
-  void qc.invalidateQueries({ queryKey: ["village"] });
+  // scope to the affected village when known; fall back to the prefix otherwise
+  void qc.invalidateQueries({ queryKey: villageId ? ["village", villageId] : ["village"] });
   void qc.invalidateQueries({ queryKey: ["villages"] });
-  void qc.invalidateQueries({ queryKey: ["build-options"] });
+  void qc.invalidateQueries({
+    queryKey: villageId ? ["build-options", villageId] : ["build-options"],
+  });
   void qc.invalidateQueries({ queryKey: ["me"] });
-  void villageId;
 };
 
 export const useQueueBuild = (villageId: string | null) => {
@@ -61,7 +64,7 @@ export const useQueueBuild = (villageId: string | null) => {
   return useMutation({
     mutationFn: (type: string) =>
       api(`/villages/${villageId}/build`, { method: "POST", body: { type } }),
-    onSuccess: () => invalidateVillage(qc),
+    onSuccess: () => invalidateVillage(qc, villageId ?? undefined),
   });
 };
 
@@ -78,7 +81,7 @@ export const useTrain = (villageId: string | null) => {
   return useMutation({
     mutationFn: (input: { unitType: string; count: number }) =>
       api(`/villages/${villageId}/train`, { method: "POST", body: input }),
-    onSuccess: () => invalidateVillage(qc),
+    onSuccess: () => invalidateVillage(qc, villageId ?? undefined),
   });
 };
 
@@ -86,7 +89,7 @@ export const useMintCoin = (villageId: string | null) => {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: () => api(`/villages/${villageId}/mint-coin`, { method: "POST", body: {} }),
-    onSuccess: () => invalidateVillage(qc),
+    onSuccess: () => invalidateVillage(qc, villageId ?? undefined),
   });
 };
 
@@ -94,7 +97,7 @@ export const useSendCommand = () => {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (input: SendCommandInput) => api("/commands", { method: "POST", body: input }),
-    onSuccess: () => invalidateVillage(qc),
+    onSuccess: (_data, input) => invalidateVillage(qc, input.originVillageId),
   });
 };
 
@@ -249,7 +252,10 @@ export const useJoinWorld = () => {
   return useMutation({
     mutationFn: (input: { worldId: string; playerName: string }) =>
       api(`/worlds/${input.worldId}/join`, { method: "POST", body: { playerName: input.playerName } }),
-    onSuccess: () => void qc.clear(), // whole context changes worlds
+    onSuccess: () => {
+      qc.clear(); // whole context changes worlds
+      reconnectSocket(); // rejoin socket rooms for the new world
+    },
   });
 };
 
@@ -257,7 +263,10 @@ export const useSwitchWorld = () => {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (worldId: string) => api(`/worlds/${worldId}/switch`, { method: "POST", body: {} }),
-    onSuccess: () => void qc.clear(),
+    onSuccess: () => {
+      qc.clear();
+      reconnectSocket();
+    },
   });
 };
 

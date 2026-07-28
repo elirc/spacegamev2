@@ -15,7 +15,10 @@ const KIND_FOR_TYPE: Record<Exclude<EventType, "POINTS_SPRINT">, ProgressKind> =
 
 /**
  * Record progress toward any ACTIVE incremental event in the world.
- * Called from the battle worker inside its transaction; must never throw.
+ * Called from the battle worker inside its transaction. A raised error
+ * propagates and rolls back the battle tx (BullMQ retries it) — swallowing an
+ * error here would leave the surrounding Postgres tx in an aborted state and
+ * fail every later statement anyway.
  */
 export async function recordEventProgress(
   worldId: string,
@@ -25,29 +28,29 @@ export async function recordEventProgress(
   tx: Tx,
 ) {
   if (amount <= 0) return;
-  try {
-    const at = now();
-    const events = await tx.event.findMany({
-      where: {
-        worldId,
-        status: "ACTIVE",
-        startsAt: { lte: at },
-        endsAt: { gt: at },
-        type: { in: Object.entries(KIND_FOR_TYPE)
-          .filter(([, k]) => k === kind)
-          .map(([type]) => type) },
-      },
-      select: { id: true },
-    });
-    for (const event of events) {
-      await tx.eventScore.upsert({
-        where: { eventId_playerId: { eventId: event.id, playerId } },
-        create: { eventId: event.id, playerId, score: amount },
-        update: { score: { increment: amount } },
-      });
-    }
-  } catch (err) {
-    console.error("event progress failed", err);
+  const at = now();
+  const events = await tx.event.findMany({
+    where: {
+      worldId,
+      status: "ACTIVE",
+      startsAt: { lte: at },
+      endsAt: { gt: at },
+      type: { in: Object.entries(KIND_FOR_TYPE)
+        .filter(([, k]) => k === kind)
+        .map(([type]) => type) },
+    },
+    select: { id: true },
+  });
+  for (const event of events) {
+    // Atomic upsert. Prisma's upsert is find-then-insert under the hood; a
+    // concurrent first-score race would raise a unique violation and — because
+    // we're inside the battle transaction — leave the tx aborted, killing the
+    // whole battle resolution. ON CONFLICT is race-free.
+    await tx.$executeRaw`
+      INSERT INTO "EventScore" ("id", "eventId", "playerId", "score", "baseline")
+      VALUES (gen_random_uuid()::text, ${event.id}, ${playerId}, ${amount}, 0)
+      ON CONFLICT ("eventId", "playerId")
+      DO UPDATE SET "score" = "EventScore"."score" + ${amount}`;
   }
 }
 
@@ -172,9 +175,23 @@ export async function handleEventEnd(eventId: string) {
 /**
  * Public events cadence: keep one event scheduled or active per open world at
  * all times, rotating through the event types. Runs at boot and from the
- * periodic sweep — idempotent.
+ * periodic sweep — idempotent. The in-flight flag stops an overdue-backlog
+ * sweep from overlapping the boot call and double-creating events (this is
+ * per-process; the check-then-create below still assumes a single scheduler
+ * process).
  */
+let ensuringEvents = false;
 export async function ensureUpcomingEvents() {
+  if (ensuringEvents) return;
+  ensuringEvents = true;
+  try {
+    await ensureUpcomingEventsInner();
+  } finally {
+    ensuringEvents = false;
+  }
+}
+
+async function ensureUpcomingEventsInner() {
   const worlds = await prisma.world.findMany({ where: { status: "OPEN" }, select: { id: true } });
   for (const world of worlds) {
     const existing = await prisma.event.findFirst({

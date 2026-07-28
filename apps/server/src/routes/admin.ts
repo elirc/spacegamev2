@@ -10,6 +10,7 @@ import {
 import { z } from "zod";
 import { createEvent } from "../services/events";
 import { gameTx, prisma } from "../lib/prisma";
+import { disconnectPlayerSockets } from "../lib/socket";
 import { authenticate, requireAdmin } from "../plugins/auth";
 import { settleResources } from "../services/economy";
 import { GameError } from "../services/economy";
@@ -36,6 +37,12 @@ export function adminRoutes(app: FastifyInstance) {
         where: { id: player.userId },
         data: { bannedAt: new Date(), banReason: body.reason },
       });
+      // handshake rejects banned users from now on; kill live sockets too
+      const players = await prisma.player.findMany({
+        where: { userId: player.userId },
+        select: { id: true },
+      });
+      for (const p of players) disconnectPlayerSockets(p.id);
       await audit(req.userId, "ban", body);
       return reply.send({ ok: true });
     } catch (err) {

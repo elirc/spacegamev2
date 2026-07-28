@@ -1,5 +1,6 @@
 import Fastify from "fastify";
 import cors from "@fastify/cors";
+import rateLimit from "@fastify/rate-limit";
 import { env } from "./lib/env";
 import { authRoutes } from "./routes/auth";
 import { villageRoutes } from "./routes/villages";
@@ -13,6 +14,12 @@ import { adminRoutes } from "./routes/admin";
 export async function buildApp(options: { logger?: boolean } = {}) {
   const app = Fastify({ logger: options.logger ?? env.NODE_ENV === "development" });
   await app.register(cors, { origin: true });
+  // Per-IP limits, enabled per-route via config.rateLimit (auth endpoints:
+  // argon2 burns real CPU and register spawns villages — the cheapest DoS in
+  // the app). Skipped under test so the integration suite can hammer freely.
+  if (env.NODE_ENV !== "test") {
+    await app.register(rateLimit, { global: false });
+  }
 
   app.get("/health", async () => ({ ok: true, now: new Date().toISOString() }));
 

@@ -43,7 +43,10 @@ export async function mintCoin(villageId: string, playerId: string, tx: Tx) {
     where: { villageId, type: "ACADEMY", level: { gte: 1 } },
   });
   if (!academy) throw new GameError("REQUIREMENTS_UNMET", "This village has no Academy");
-  await spendResources(villageId, COIN_COST, tx);
+  const village = await spendResources(villageId, COIN_COST, tx);
+  // Re-check ownership under the row lock — the route's pre-lock check can
+  // race a conquest committing in between.
+  if (village.playerId !== playerId) throw new GameError("FORBIDDEN", "Not your village");
   const player = await tx.player.update({
     where: { id: playerId },
     data: { coinsMinted: { increment: 1 } },

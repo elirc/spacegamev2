@@ -55,6 +55,11 @@ export function Countdown({
   const remaining = target - now;
   const [fired, setFired] = useState(false);
 
+  // re-arm the completion latch when this instance is reused for a new target
+  useEffect(() => {
+    setFired(false);
+  }, [target]);
+
   useEffect(() => {
     if (remaining <= 0 && !fired) {
       setFired(true);

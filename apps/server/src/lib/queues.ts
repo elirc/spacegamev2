@@ -46,6 +46,20 @@ export const scheduleGameJob = async (
   return jobId;
 };
 
+/** Bulk add — one Redis round trip instead of one per job. */
+export const scheduleGameJobs = async (
+  jobs: Array<{ name: GameJobName; entityId: string; delayMs: number }>,
+) => {
+  if (jobs.length === 0) return;
+  await gameQueue.addBulk(
+    jobs.map((j) => ({
+      name: j.name,
+      data: { entityId: j.entityId },
+      opts: { delay: Math.max(0, j.delayMs), jobId: jobIdFor(j.name, j.entityId) },
+    })),
+  );
+};
+
 export const removeGameJob = async (jobId: string) => {
   const job = await gameQueue.getJob(jobId);
   if (job) await job.remove().catch(() => undefined);

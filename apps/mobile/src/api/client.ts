@@ -18,7 +18,7 @@ export class ApiError extends Error {
 
 let refreshing: Promise<boolean> | null = null;
 
-async function tryRefresh(): Promise<boolean> {
+export async function tryRefresh(): Promise<boolean> {
   const { refreshToken, setTokens, logout } = useSession.getState();
   if (!refreshToken) return false;
   if (!refreshing) {
@@ -30,7 +30,9 @@ async function tryRefresh(): Promise<boolean> {
           body: JSON.stringify({ refreshToken }),
         });
         if (!res.ok) {
-          await logout();
+          // only a genuinely rejected token ends the session; on 429/5xx keep
+          // the tokens and let the caller surface the error
+          if (res.status === 401 || res.status === 403) await logout();
           return false;
         }
         const body = await res.json();

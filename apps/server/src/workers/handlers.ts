@@ -9,7 +9,7 @@ import {
   type UnitType,
 } from "@warband/shared";
 import { gameTx, prisma } from "../lib/prisma";
-import { removeGameJob, scheduleGameJob, type GameJobName } from "../lib/queues";
+import { removeGameJob, scheduleGameJobs, type GameJobName } from "../lib/queues";
 import { emitToAlliance, emitToPlayer } from "../lib/socket";
 import { pushToPlayer } from "../lib/push";
 import { now } from "../lib/time";
@@ -33,8 +33,9 @@ interface Effects {
 const newEffects = (): Effects => ({ jobs: [], removeJobs: [], emits: [], pushes: [] });
 
 async function applyEffects(fx: Effects) {
-  for (const jobId of fx.removeJobs) await removeGameJob(jobId);
-  for (const j of fx.jobs) await scheduleGameJob(j.name, j.entityId, j.delayMs);
+  // Redis round trips are the worker's per-job floor under a wave — batch them.
+  if (fx.removeJobs.length > 0) await Promise.all(fx.removeJobs.map(removeGameJob));
+  await scheduleGameJobs(fx.jobs);
   for (const e of fx.emits) {
     if (e.playerId) emitToPlayer(e.playerId, e.event, e.payload);
     if (e.allianceId) emitToAlliance(e.allianceId, e.event, e.payload);
@@ -62,7 +63,10 @@ export async function handleBuildComplete(itemId: string) {
     if (!item) return null; // already handled — idempotent (Doc 01 §10.2)
     if (item.completesAt.getTime() > Date.now() + 1500) return null; // rescheduled/cancelled
 
-    await tx.buildQueueItem.delete({ where: { id: itemId } });
+    // atomic claim: the reconcile sweep runs these handlers concurrently with
+    // the worker — deleteMany returns 0 for the loser instead of throwing
+    const claimed = await tx.buildQueueItem.deleteMany({ where: { id: itemId } });
+    if (claimed.count === 0) return null;
     const village = await settleResources(item.villageId, tx);
     await tx.building.upsert({
       where: { villageId_type: { villageId: item.villageId, type: item.buildingType } },
@@ -98,7 +102,8 @@ export async function handleTrainComplete(itemId: string) {
     if (!item) return null;
     if (item.completesAt.getTime() > Date.now() + 1500) return null;
 
-    await tx.trainQueueItem.delete({ where: { id: itemId } });
+    const claimed = await tx.trainQueueItem.deleteMany({ where: { id: itemId } });
+    if (claimed.count === 0) return null;
     const village = await settleResources(item.villageId, tx);
     await addUnits(item.villageId, item.unitType, item.count, null, tx);
 
@@ -124,8 +129,15 @@ export async function handleTrainComplete(itemId: string) {
 
 /**
  * Same-tick determinism (Doc 01 §10.5): before touching this command, resolve
- * every due command on the same target in (arrivesAt, departedAt, id) order.
- * The worker runs with concurrency 1, so this is race-free.
+ * every due command on the same target — RETURNS INCLUDED — in
+ * (arrivesAt, departedAt, id) order.
+ *
+ * This is safe at worker concurrency > 1: a later command's job cannot jump
+ * the queue because every job first walks the due list in order, and each
+ * attempt to resolve an earlier command blocks on that command's row lock
+ * (the atomic status claim) until whoever claimed it commits. Two jobs for
+ * the same village therefore always apply effects in due-list order; jobs
+ * for different villages don't interact at all.
  */
 export async function handleCommandArrive(commandId: string) {
   const command = await prisma.command.findUnique({
@@ -133,19 +145,31 @@ export async function handleCommandArrive(commandId: string) {
     select: { targetVillageId: true, arrivesAt: true, status: true },
   });
   if (!command || command.status !== "MARCHING") return;
+  await resolveDueAtVillage(command.targetVillageId, command.arrivesAt);
+}
 
+export async function handleCommandReturn(commandId: string) {
+  const command = await prisma.command.findUnique({
+    where: { id: commandId },
+    select: { targetVillageId: true, arrivesAt: true, status: true },
+  });
+  if (!command || command.status !== "MARCHING") return;
+  await resolveDueAtVillage(command.targetVillageId, command.arrivesAt);
+}
+
+async function resolveDueAtVillage(villageId: string, upTo: Date) {
   const due = await prisma.command.findMany({
     where: {
-      targetVillageId: command.targetVillageId,
+      targetVillageId: villageId,
       status: "MARCHING",
-      kind: { not: "RETURN" },
-      arrivesAt: { lte: command.arrivesAt },
+      arrivesAt: { lte: upTo },
     },
     orderBy: [{ arrivesAt: "asc" }, { departedAt: "asc" }, { id: "asc" }],
-    select: { id: true },
+    select: { id: true, kind: true },
   });
   for (const cmd of due) {
-    await resolveArrival(cmd.id);
+    if (cmd.kind === "RETURN") await resolveReturn(cmd.id);
+    else await resolveArrival(cmd.id);
   }
 }
 
@@ -563,7 +587,7 @@ export async function handleTradeReturn(shipmentId: string) {
 
 // ── command.return ───────────────────────────────────────────────────────────
 
-export async function handleCommandReturn(commandId: string) {
+async function resolveReturn(commandId: string) {
   const fx = newEffects();
   const resolved = await gameTx(async (tx) => {
     const claimed = await tx.command.updateMany({

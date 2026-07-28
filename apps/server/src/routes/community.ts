@@ -11,11 +11,11 @@ import {
 } from "@warband/shared";
 import { gameTx, prisma } from "../lib/prisma";
 import { scheduleGameJob } from "../lib/queues";
-import { emitToWorld } from "../lib/socket";
+import { disconnectPlayerSockets, emitToWorld } from "../lib/socket";
 import { isClean, makeRateLimiter } from "../lib/moderation";
 import { now } from "../lib/time";
 import { authenticate } from "../plugins/auth";
-import { GameError, settleResources } from "../services/economy";
+import { GameError, peekVillage } from "../services/economy";
 import {
   acceptOffer,
   availableMerchants,
@@ -84,24 +84,44 @@ export function communityRoutes(app: FastifyInstance) {
       });
       if (nameTaken) throw new GameError("NAME_TAKEN", "Player name already taken in that world");
 
-      const player = await gameTx(async (tx) => {
-        const player = await tx.player.create({
-          data: {
-            userId: req.userId,
+      const join = () =>
+        gameTx(async (tx) => {
+          const player = await tx.player.create({
+            data: {
+              userId: req.userId,
+              worldId: world.id,
+              name: body.playerName,
+              protectionUntil: new Date(),
+            },
+          });
+          const village = await spawnPlayerVillage(tx, {
             worldId: world.id,
-            name: body.playerName,
-            protectionUntil: new Date(),
-          },
+            playerId: player.id,
+            playerName: player.name,
+          });
+          await recomputePoints(village.id, tx);
+          return player;
         });
-        const village = await spawnPlayerVillage(tx, {
-          worldId: world.id,
-          playerId: player.id,
-          playerName: player.name,
-        });
-        await recomputePoints(village.id, tx);
-        return player;
-      });
+      // spawn-tile collisions re-roll; deterministic uniques map to GameErrors
+      let player: Awaited<ReturnType<typeof join>>;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          player = await join();
+          break;
+        } catch (err) {
+          const e = err as { code?: string; meta?: { target?: unknown } };
+          if (e.code === "P2002") {
+            const target = Array.isArray(e.meta?.target) ? e.meta.target.join(",") : String(e.meta?.target ?? "");
+            if (target.includes("userId")) throw new GameError("ALREADY_JOINED", "You already play in this world");
+            if (target.includes("name")) throw new GameError("NAME_TAKEN", "Player name already taken in that world");
+            if (attempt < 2) continue;
+          }
+          throw err;
+        }
+      }
       await prisma.user.update({ where: { id: req.userId }, data: { lastWorldId: world.id } });
+      // live sockets still carry the old world's rooms/identity
+      disconnectPlayerSockets(req.playerId);
       return reply.code(201).send({ player: { id: player.id, name: player.name, worldId: world.id } });
     } catch (err) {
       return sendError(reply, err);
@@ -116,6 +136,10 @@ export function communityRoutes(app: FastifyInstance) {
       });
       if (!member) throw new GameError("NOT_FOUND", "You don't play in that world");
       await prisma.user.update({ where: { id: req.userId }, data: { lastWorldId: req.params.id } });
+      // Force live sockets to reconnect: the handshake re-derives
+      // playerId/world/alliance rooms from lastWorldId, otherwise the client
+      // keeps receiving the old world's events until the next reconnect.
+      disconnectPlayerSockets(req.playerId);
       return reply.send({ ok: true });
     } catch (err) {
       return sendError(reply, err);
@@ -126,12 +150,11 @@ export function communityRoutes(app: FastifyInstance) {
 
   app.get<{ Params: { id: string } }>("/villages/:id/market", async (req, reply) => {
     try {
-      const view = await gameTx(async (tx) => {
-        const village = await settleResources(req.params.id, tx);
-        if (village.playerId !== req.playerId) throw new GameError("FORBIDDEN", "Not your village");
-        const free = await availableMerchants(village.id, village.buildings.MARKET, tx);
-        return { village, free };
-      });
+      // read-only view: no lock, no writes (see villageView)
+      const village = await peekVillage(req.params.id, prisma);
+      if (village.playerId !== req.playerId) throw new GameError("FORBIDDEN", "Not your village");
+      const free = await availableMerchants(village.id, village.buildings.MARKET, prisma);
+      const view = { village, free };
       const [myOffers, shipmentsOut, shipmentsIn] = await Promise.all([
         prisma.tradeOffer.findMany({
           where: { villageId: req.params.id, status: "OPEN" },

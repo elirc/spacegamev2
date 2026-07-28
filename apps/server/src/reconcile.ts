@@ -17,24 +17,29 @@ import { ensureUpcomingEvents, handleEventEnd, handleEventStart } from "./servic
  * swallowed it). Handlers are idempotent, so overlapping with live worker
  * jobs is safe. `graceMs` avoids racing jobs that are due right now.
  */
-export async function resolveOverdue(graceMs = 0) {
+export async function resolveOverdue(graceMs = 0, batch = 1000) {
   const cutoff = new Date(Date.now() - graceMs);
 
+  // `take` bounds memory after long downtime; the next sweep (or the next
+  // loop of startup reconciliation) picks up the remainder in order.
   const overdueBuilds = await prisma.buildQueueItem.findMany({
     where: { completesAt: { lte: cutoff } },
     orderBy: { completesAt: "asc" },
+    take: batch,
   });
   for (const item of overdueBuilds) await handleBuildComplete(item.id);
 
   const overdueTrains = await prisma.trainQueueItem.findMany({
     where: { completesAt: { lte: cutoff } },
     orderBy: { completesAt: "asc" },
+    take: batch,
   });
   for (const item of overdueTrains) await handleTrainComplete(item.id);
 
   const overdueCommands = await prisma.command.findMany({
     where: { status: "MARCHING", arrivesAt: { lte: cutoff } },
     orderBy: [{ arrivesAt: "asc" }, { departedAt: "asc" }, { id: "asc" }],
+    take: batch,
   });
   for (const cmd of overdueCommands) {
     if (cmd.kind === "RETURN") await handleCommandReturn(cmd.id);
@@ -44,6 +49,7 @@ export async function resolveOverdue(graceMs = 0) {
   const overdueShipments = await prisma.tradeShipment.findMany({
     where: { status: { in: ["MARCHING", "RETURNING"] }, arrivesAt: { lte: cutoff } },
     orderBy: { arrivesAt: "asc" },
+    take: batch,
   });
   for (const s of overdueShipments) {
     if (s.status === "MARCHING") await handleTradeArrive(s.id);
@@ -78,8 +84,20 @@ export async function resolveOverdue(graceMs = 0) {
  * no job. The sweep turns "stuck until next restart" into "stuck ≤60s".
  */
 export function startReconcileSweep(intervalMs = 60_000) {
-  const timer = setInterval(() => {
-    resolveOverdue(10_000).catch((err) => console.error("reconcile sweep failed", err));
+  // in-flight guard: a sweep slower than the interval (big overdue backlog)
+  // must not overlap the next tick — overlapping sweeps double-walk the same
+  // rows and race ensureUpcomingEvents' check-then-create.
+  let running = false;
+  const timer = setInterval(async () => {
+    if (running) return;
+    running = true;
+    try {
+      await resolveOverdue(10_000);
+    } catch (err) {
+      console.error("reconcile sweep failed", err);
+    } finally {
+      running = false;
+    }
   }, intervalMs);
   timer.unref();
   return timer;
@@ -91,7 +109,14 @@ export function startReconcileSweep(intervalMs = 60_000) {
  */
 export async function reconcile() {
   const nowDate = new Date();
-  const total = await resolveOverdue();
+  // resolveOverdue is batched — drain fully at boot (bounded: each pass only
+  // re-finds rows that are still pending, so a clean pass returns 0)
+  let total = 0;
+  for (let pass = 0; pass < 20; pass++) {
+    const n = await resolveOverdue();
+    total += n;
+    if (n === 0) break;
+  }
 
   // Re-schedule future jobs (idempotent thanks to deterministic jobIds)
   const futureBuilds = await prisma.buildQueueItem.findMany({

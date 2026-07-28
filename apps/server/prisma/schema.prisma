@@ -69,6 +69,7 @@ model Player {
 
   @@unique([userId, worldId])
   @@unique([worldId, name])
+  @@index([worldId, points(sort: Desc)])
 }
 
 model Village {
@@ -101,6 +102,7 @@ model Village {
 
   @@unique([worldId, x, y])
   @@index([worldId, playerId])
+  @@index([playerId])
 }
 
 model Building {
@@ -124,6 +126,7 @@ model BuildQueueItem {
   jobId        String
 
   @@index([villageId, completesAt])
+  @@index([completesAt])
 }
 
 model TrainQueueItem {
@@ -137,6 +140,7 @@ model TrainQueueItem {
   jobId       String
 
   @@index([villageId, completesAt])
+  @@index([completesAt])
 }
 
 model VillageUnit {
@@ -149,6 +153,7 @@ model VillageUnit {
   supportFromVillageId String?
 
   @@unique([villageId, unitType, supportFromVillageId])
+  @@index([supportFromVillageId])
 }
 
 model Command {
@@ -172,6 +177,8 @@ model Command {
 
   @@index([targetVillageId, status, arrivesAt])
   @@index([originVillageId, status])
+  @@index([status, arrivesAt])
+  @@index([ownerPlayerId, status])
 }
 
 model CommandUnit {
@@ -180,6 +187,8 @@ model CommandUnit {
   commandId String
   unitType  String
   count     Int
+
+  @@index([commandId])
 }
 
 model Report {
@@ -291,6 +300,7 @@ model TradeShipment {
 
   @@index([homeVillageId, status])
   @@index([status, arrivesAt])
+  @@index([toVillageId, status])
 }
 
 // ── Events & competitions ────────────────────────────────────────────────────

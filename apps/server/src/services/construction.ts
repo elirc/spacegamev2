@@ -78,12 +78,22 @@ export async function queueBuild(
 
 /** Cancel a queued item: 90% refund, remove job, shift later items earlier. */
 export async function cancelBuild(itemId: string, playerId: string, tx: Tx) {
-  const item = await tx.buildQueueItem.findUnique({
+  // Take the village row lock BEFORE touching the queue. Deleting/reading the
+  // queue first races a concurrent queueBuild (which locks first): the cancel
+  // tx would snapshot `remaining` without the uncommitted new item, skip the
+  // repricing shift, and let a player skip a building level for a 90% refund.
+  const ref = await tx.buildQueueItem.findUnique({
     where: { id: itemId },
-    include: { village: { select: { id: true, playerId: true, worldId: true } } },
+    select: { villageId: true },
   });
+  if (!ref) throw new GameError("NOT_FOUND", "Queue item not found");
+  const village = await settleResources(ref.villageId, tx); // ← the lock
+  if (village.playerId !== playerId) throw new GameError("FORBIDDEN", "Not your village");
+
+  // Re-read under the lock — the item may have completed or been cancelled
+  // while we waited for the lock.
+  const item = await tx.buildQueueItem.findUnique({ where: { id: itemId } });
   if (!item) throw new GameError("NOT_FOUND", "Queue item not found");
-  if (item.village.playerId !== playerId) throw new GameError("FORBIDDEN", "Not your village");
 
   const cost = buildCostFor(item.buildingType as BuildingType, item.targetLevel);
   await tx.buildQueueItem.delete({ where: { id: itemId } });
@@ -91,10 +101,9 @@ export async function cancelBuild(itemId: string, playerId: string, tx: Tx) {
   const refund = { wood: cost.wood * 0.9, clay: cost.clay * 0.9, iron: cost.iron * 0.9 };
 
   const remaining = await tx.buildQueueItem.findMany({
-    where: { villageId: item.village.id },
+    where: { villageId: village.id },
     orderBy: { completesAt: "asc" },
   });
-  const village = await settleResources(item.village.id, tx);
   const at = now();
   let cursor = at;
   const rescheduled: Array<{ id: string; jobId: string; delayMs: number }> = [];
@@ -136,8 +145,8 @@ export async function cancelBuild(itemId: string, playerId: string, tx: Tx) {
     }
   }
 
-  await depositResources(item.village.id, refund, tx);
-  return { removedJobId: item.jobId, rescheduled, villageId: item.village.id };
+  await depositResources(village.id, refund, tx);
+  return { removedJobId: item.jobId, rescheduled, villageId: village.id };
 }
 
 /** Apply the side effects of cancelBuild outside the transaction. */
@@ -163,6 +172,11 @@ export async function recomputePoints(villageId: string, tx: Tx) {
   );
   await tx.village.update({ where: { id: villageId }, data: { points } });
   if (village.playerId) {
+    // Serialize the player-total write: two concurrent recomputes for
+    // different villages of the same player would each sum with the other's
+    // not-yet-committed points and the last writer would win with a stale
+    // total. Lock order everywhere is village → player.
+    await tx.$queryRaw`SELECT id FROM "Player" WHERE id = ${village.playerId} FOR UPDATE`;
     const villages = await tx.village.findMany({
       where: { playerId: village.playerId },
       select: { id: true, points: true },

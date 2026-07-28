@@ -44,6 +44,9 @@ const requireOfficer = (player: { allianceId: string | null; role: string }, all
 };
 
 async function joinAlliance(tx: Tx, playerId: string, allianceId: string) {
+  // lock the alliance row: two officers accepting two applications at 39/40
+  // would both count 39 and overshoot the cap
+  await tx.$queryRaw`SELECT id FROM "Alliance" WHERE id = ${allianceId} FOR UPDATE`;
   const count = await tx.player.count({ where: { allianceId } });
   if (count >= MAX_MEMBERS) throw new GameError("ALLIANCE_FULL", `Alliances cap at ${MAX_MEMBERS} members`);
   await tx.player.update({
@@ -66,6 +69,9 @@ async function expelMemberSupport(tx: Tx, playerId: string, allianceId: string) 
     select: { villageId: true },
     distinct: ["villageId"],
   });
+  // canonical lock order: this tx locks several villages one by one — sorted
+  // ids keep two concurrent kicks/leaves (or a racing trade) from deadlocking
+  stacks.sort((a, b) => a.villageId.localeCompare(b.villageId));
   const jobs: Array<{ entityId: string; delayMs: number }> = [];
   for (const { villageId } of stacks) {
     // row-lock the host village before mutating its garrison stacks

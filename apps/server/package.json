@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.json --noEmit",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
+    "bench:wave": "tsx scripts/bench-wave.ts",
     "db:migrate": "prisma migrate dev",
     "db:deploy": "prisma migrate deploy",
     "db:generate": "prisma generate",
@@ -15,7 +16,7 @@
   },
   "dependencies": {
     "@fastify/cors": "^10.0.1",
-    "jsonwebtoken": "^9.0.2",
+    "@fastify/rate-limit": "^11.1.0",
     "@prisma/client": "^6.1.0",
     "@warband/shared": "workspace:*",
     "argon2": "^0.41.1",
@@ -24,6 +25,7 @@
     "expo-server-sdk": "^3.13.0",
     "fastify": "^5.2.0",
     "ioredis": "^5.4.2",
+    "jsonwebtoken": "^9.0.2",
     "socket.io": "^4.8.1",
     "zod": "^3.24.1"
   },

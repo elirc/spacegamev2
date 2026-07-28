@@ -31,6 +31,8 @@ export default function RootLayout() {
 
   useEffect(() => {
     if (accessToken) {
+      // no-op on token refresh while a socket exists (only updates its auth);
+      // creates a socket on login / when none exists
       connectSocket(queryClient);
       setSocketReady(true);
     } else {
@@ -40,8 +42,9 @@ export default function RootLayout() {
       queryClient.clear();
       useGame.getState().reset();
     }
-    return () => disconnectSocket();
   }, [accessToken]);
+  // tear the socket down only when the app root unmounts, not on every token change
+  useEffect(() => () => disconnectSocket(), []);
   void socketReady;
 
   if (!hydrated) return <View style={{ flex: 1, backgroundColor: colors.bg }} />;

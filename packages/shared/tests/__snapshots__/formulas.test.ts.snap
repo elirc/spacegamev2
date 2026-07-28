@@ -594,6 +594,83 @@ exports[`formula snapshots, levels 1–25 (rebalancing must be a deliberate diff
       "wood": 19228,
     },
   ],
+  "MARKET": [
+    {
+      "clay": 100,
+      "iron": 100,
+      "wood": 100,
+    },
+    {
+      "clay": 126,
+      "iron": 126,
+      "wood": 126,
+    },
+    {
+      "clay": 158,
+      "iron": 158,
+      "wood": 158,
+    },
+    {
+      "clay": 200,
+      "iron": 200,
+      "wood": 200,
+    },
+    {
+      "clay": 252,
+      "iron": 252,
+      "wood": 252,
+    },
+    {
+      "clay": 317,
+      "iron": 317,
+      "wood": 317,
+    },
+    {
+      "clay": 400,
+      "iron": 400,
+      "wood": 400,
+    },
+    {
+      "clay": 504,
+      "iron": 504,
+      "wood": 504,
+    },
+    {
+      "clay": 635,
+      "iron": 635,
+      "wood": 635,
+    },
+    {
+      "clay": 800,
+      "iron": 800,
+      "wood": 800,
+    },
+    {
+      "clay": 1008,
+      "iron": 1008,
+      "wood": 1008,
+    },
+    {
+      "clay": 1270,
+      "iron": 1270,
+      "wood": 1270,
+    },
+    {
+      "clay": 1601,
+      "iron": 1601,
+      "wood": 1601,
+    },
+    {
+      "clay": 2017,
+      "iron": 2017,
+      "wood": 2017,
+    },
+    {
+      "clay": 2542,
+      "iron": 2542,
+      "wood": 2542,
+    },
+  ],
   "TIMBER": [
     {
       "clay": 60,
@@ -1431,6 +1508,68 @@ exports[`formula snapshots, levels 1–25 (rebalancing must be a deliberate diff
       "hq10": 25422,
     },
   ],
+  "MARKET": [
+    {
+      "hq0": 2700,
+      "hq10": 1795,
+    },
+    {
+      "hq0": 3186,
+      "hq10": 2118,
+    },
+    {
+      "hq0": 3759,
+      "hq10": 2499,
+    },
+    {
+      "hq0": 4436,
+      "hq10": 2949,
+    },
+    {
+      "hq0": 5234,
+      "hq10": 3480,
+    },
+    {
+      "hq0": 6176,
+      "hq10": 4106,
+    },
+    {
+      "hq0": 7288,
+      "hq10": 4845,
+    },
+    {
+      "hq0": 8600,
+      "hq10": 5718,
+    },
+    {
+      "hq0": 10148,
+      "hq10": 6747,
+    },
+    {
+      "hq0": 11975,
+      "hq10": 7961,
+    },
+    {
+      "hq0": 14131,
+      "hq10": 9394,
+    },
+    {
+      "hq0": 16675,
+      "hq10": 11086,
+    },
+    {
+      "hq0": 19676,
+      "hq10": 13081,
+    },
+    {
+      "hq0": 23218,
+      "hq10": 15436,
+    },
+    {
+      "hq0": 27397,
+      "hq10": 18214,
+    },
+  ],
   "TIMBER": [
     {
       "hq0": 600,
@@ -1849,6 +1988,23 @@ exports[`formula snapshots, levels 1–25 (rebalancing must be a deliberate diff
     979,
     1178,
     1416,
+  ],
+  "MARKET": [
+    5,
+    11,
+    18,
+    27,
+    37,
+    49,
+    64,
+    82,
+    103,
+    129,
+    160,
+    197,
+    242,
+    295,
+    359,
   ],
   "TIMBER": [
     3,

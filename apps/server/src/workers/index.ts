@@ -10,10 +10,16 @@ import {
   handleTrainComplete,
 } from "./handlers";
 import { handleEventEnd, handleEventStart } from "../services/events";
+import { env } from "../lib/env";
 
 /**
- * Single worker, concurrency 1 — deterministic same-tick ordering (Doc 01
- * §10.5) depends on serialized processing. Redis schedules; Postgres is truth.
+ * Single worker, concurrency WORKER_CONCURRENCY. Same-tick ordering (Doc 01
+ * §10.5) no longer depends on serialized processing: every command job walks
+ * its village's due list in (arrivesAt, departedAt, id) order, and atomic
+ * claims + row locks serialize same-village work across concurrent handlers
+ * (see handlers.ts). Different villages resolve in parallel — that's what
+ * lets a thousand-attack wave drain in seconds instead of minutes.
+ * Redis schedules; Postgres is truth.
  */
 export function startWorkers() {
   const worker = new Worker<GameJobData>(
@@ -42,7 +48,7 @@ export function startWorkers() {
           console.warn("Unknown job", name);
       }
     },
-    { connection: redisConnection, concurrency: 1 },
+    { connection: redisConnection, concurrency: env.WORKER_CONCURRENCY },
   );
   worker.on("failed", (job, err) => {
     console.error(`job ${job?.name}:${job?.data.entityId} failed`, err);

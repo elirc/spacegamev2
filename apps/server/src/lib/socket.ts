@@ -20,14 +20,15 @@ export function initSocket(httpServer: HttpServer) {
       const payload = verifyAccessToken(token);
       const user = await prisma.user.findUnique({
         where: { id: payload.sub },
-        select: { lastWorldId: true },
+        select: { lastWorldId: true, bannedAt: true },
       });
+      if (!user || user.bannedAt) return next(new Error("unauthorized"));
       const players = await prisma.player.findMany({
         where: { userId: payload.sub },
         select: { id: true, allianceId: true, worldId: true },
       });
       const player =
-        players.find((p) => p.worldId === user?.lastWorldId) ?? players[0];
+        players.find((p) => p.worldId === user.lastWorldId) ?? players[0];
       if (!player) return next(new Error("no player"));
       socket.data.playerId = player.id;
       socket.data.allianceId = player.allianceId;
@@ -73,4 +74,13 @@ export const refreshAllianceRoom = (
   const room = io.in(`player:${playerId}`);
   if (oldAllianceId) room.socketsLeave(`alliance:${oldAllianceId}`);
   if (newAllianceId) room.socketsJoin(`alliance:${newAllianceId}`);
+};
+
+/**
+ * Force a player's live sockets to reconnect (world switch re-derives
+ * playerId/world/alliance rooms in the handshake) or to go away entirely
+ * (ban, account deletion — the handshake then rejects them).
+ */
+export const disconnectPlayerSockets = (playerId: string) => {
+  io?.in(`player:${playerId}`).disconnectSockets(true);
 };

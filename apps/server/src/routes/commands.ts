@@ -14,6 +14,13 @@ import { parse, sendError } from "./helpers";
 const commandWindow = new Map<string, number[]>();
 const commandAllowed = (playerId: string) => {
   const nowMs = Date.now();
+  // bound the map — without eviction every player who ever sent a command
+  // keeps an entry for the life of the process
+  if (commandWindow.size > 10_000) {
+    for (const [key, ts] of commandWindow) {
+      if (ts.length === 0 || nowMs - ts[ts.length - 1] >= 60_000) commandWindow.delete(key);
+    }
+  }
   const times = (commandWindow.get(playerId) ?? []).filter((t) => nowMs - t < 60_000);
   if (times.length >= 30) return false;
   times.push(nowMs);

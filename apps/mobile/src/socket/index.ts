@@ -1,19 +1,27 @@
 import { io, type Socket } from "socket.io-client";
 import type { QueryClient } from "@tanstack/react-query";
-import { API_URL } from "../api/client";
+import { API_URL, tryRefresh } from "../api/client";
 import { useSession } from "../stores/session";
+import { useGame } from "../stores/game";
 
 let socket: Socket | null = null;
 
 /**
  * Socket events → query invalidation (Doc 01 §7.2). The client sends nothing
- * gameplay-relevant over the socket; on reconnect we refetch everything
- * (never trust client time — Doc 01 §10.3).
+ * gameplay-relevant over the socket. One socket instance survives access-token
+ * refreshes (we only swap `socket.auth`); on RE-connect we refetch a narrow
+ * curated set — never the whole cache (never trust client time — Doc 01 §10.3).
  */
 export function connectSocket(qc: QueryClient) {
   const { accessToken } = useSession.getState();
   if (!accessToken) return;
-  if (socket) socket.disconnect();
+
+  // token refresh on a live socket: keep the connection, just ensure the next
+  // reconnect handshake uses the fresh token
+  if (socket) {
+    socket.auth = { token: accessToken };
+    return socket;
+  }
 
   socket = io(API_URL, { auth: { token: accessToken }, transports: ["websocket"] });
 
@@ -23,10 +31,51 @@ export function connectSocket(qc: QueryClient) {
     void qc.invalidateQueries({ queryKey: ["build-options"] });
   };
 
+  let hasConnected = false;
   socket.on("connect", () => {
-    // reconcile after reconnect: refetch all server state
-    void qc.invalidateQueries();
+    if (!hasConnected) {
+      // first connect: queries were just fetched, nothing was missed
+      hasConnected = true;
+      return;
+    }
+    // reconnect: events may have been missed while offline. Refetch a narrow
+    // set, jittered 0-2s so a mass reconnect doesn't stampede the server.
+    setTimeout(() => {
+      const { activeVillageId } = useGame.getState();
+      if (activeVillageId) {
+        void qc.invalidateQueries({ queryKey: ["village", activeVillageId] });
+      }
+      void qc.invalidateQueries({ queryKey: ["villages"] });
+      // reports is an infinite query: trim to the first page before
+      // invalidating so only that page refetches
+      qc.setQueryData<{ pages: unknown[]; pageParams: unknown[] }>(["reports"], (data) =>
+        data
+          ? { pages: data.pages.slice(0, 1), pageParams: data.pageParams.slice(0, 1) }
+          : data,
+      );
+      void qc.invalidateQueries({ queryKey: ["reports"] });
+      void qc.invalidateQueries({ queryKey: ["war-room"] });
+    }, Math.random() * 2000);
   });
+
+  // auth-failure recovery: refresh the token and retry once per 10s at most;
+  // anything else is left to socket.io's built-in reconnection
+  let lastAuthRetryAt = 0;
+  socket.on("connect_error", (err) => {
+    const msg = (err?.message ?? "").toLowerCase();
+    if (!msg.includes("unauthorized") && !msg.includes("no player")) return;
+    const now = Date.now();
+    if (now - lastAuthRetryAt < 10_000) return;
+    lastAuthRetryAt = now;
+    void tryRefresh().then((ok) => {
+      if (!ok || !socket) return;
+      const { accessToken: fresh } = useSession.getState();
+      if (!fresh) return;
+      socket.auth = { token: fresh };
+      socket.connect();
+    });
+  });
+
   socket.on("build:completed", invalidateGame);
   socket.on("train:completed", invalidateGame);
   socket.on("resources:sync", invalidateGame);
@@ -51,6 +100,18 @@ export function connectSocket(qc: QueryClient) {
   socket.on("alliance:member-left", () => void qc.invalidateQueries({ queryKey: ["alliance"] }));
 
   return socket;
+}
+
+/**
+ * Force a fresh handshake (e.g. after world join/switch) so the server
+ * middleware re-derives playerId/worldId/allianceId for the new context.
+ */
+export function reconnectSocket() {
+  if (!socket) return;
+  const { accessToken } = useSession.getState();
+  if (accessToken) socket.auth = { token: accessToken };
+  socket.disconnect();
+  socket.connect();
 }
 
 export function disconnectSocket() {
