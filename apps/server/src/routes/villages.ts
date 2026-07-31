@@ -95,8 +95,12 @@ export function villageRoutes(app: FastifyInstance) {
         where: { playerId: req.playerId },
         select: { id: true },
       });
-      const views = [];
-      for (const v of villages) views.push(await villageView(v.id, req.playerId));
+      // villageView is ~9 queries; run villages in parallel instead of
+      // serially (~90 sequential queries for a 10-village account, and mobile
+      // polls this endpoint)
+      const views = await Promise.all(
+        villages.map((v) => villageView(v.id, req.playerId)),
+      );
       return reply.send({ villages: views });
     } catch (err) {
       return sendError(reply, err);

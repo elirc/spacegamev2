@@ -30,9 +30,9 @@ export default function BarracksScreen() {
       {error ? <Text style={{ color: colors.red, marginBottom: spacing.sm }}>{error}</Text> : null}
       {(Object.keys(UNITS) as UnitType[]).map((type) => {
         const stats = UNITS[type];
-        const unlock = UNIT_UNLOCK_BARRACKS[type] ?? 1;
+        const unlock = UNIT_UNLOCK_BARRACKS[type];
         const locked = barracks < unlock;
-        const needsAcademy = type === "NOBLE" && village.buildings.ACADEMY < 1;
+        const needsAcademy = (stats.isNoble ?? false) && village.buildings.ACADEMY < 1;
         const count = parseInt(counts[type] ?? "", 10) || 0;
         const cost = unitCost({ [type]: Math.max(1, count) });
         const maxByPop = Math.floor(freePop / stats.pop);

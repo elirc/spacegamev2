@@ -25,6 +25,20 @@ model User {
   lastWorldId   String? // active world context for multi-world users
   createdAt     DateTime  @default(now())
   players       Player[]
+  refreshTokens RefreshToken[]
+}
+
+// One row per outstanding refresh token (jti). Rotation deletes the used row
+// and issues a fresh one, so a leaked/stolen refresh token dies the moment the
+// legitimate client refreshes; logout and ban/delete revoke explicitly.
+model RefreshToken {
+  id        String   @id @default(uuid()) // the JWT's jti claim
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId])
 }
 
 model World {
@@ -81,6 +95,8 @@ model Village {
   name               String
   x                  Int
   y                  Int
+  // MIRROR of packages/shared: 26 = villagePoints(STARTING_BUILDINGS),
+  // 100 = MAX_LOYALTY. Prisma can't import TS — keep in sync on rebalance.
   points             Int      @default(26)
   loyalty            Int      @default(100)
   loyaltyUpdatedAt   DateTime @default(now()) // Doc 03 §7
@@ -230,6 +246,7 @@ model AllianceInvite {
   expiresAt  DateTime
 
   @@unique([allianceId, playerId])
+  @@index([playerId]) // GET /invites looks up by player
 }
 
 model AllianceMessage {
@@ -252,6 +269,8 @@ model AdminAuditLog {
   action    String
   details   Json
   createdAt DateTime @default(now())
+
+  @@index([createdAt(sort: Desc)])
 }
 
 // Doc 05 §3/§4 — broadcast news cards
@@ -279,6 +298,7 @@ model TradeOffer {
   createdAt DateTime @default(now())
 
   @@index([worldId, status, createdAt(sort: Desc)])
+  @@index([villageId, status]) // per-village "my offers" + open-offer cap
 }
 
 model TradeShipment {

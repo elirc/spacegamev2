@@ -3,24 +3,39 @@ import { BUILDING_TYPES, COMMAND_KINDS, EVENT_TYPES, UNIT_TYPES } from "../types
 
 // ── Auth ─────────────────────────────────────────────────────────────────────
 
+// No leading/trailing/consecutive spaces — "Bob " could otherwise visually
+// impersonate "Bob" (uniqueness checks are also case-insensitive server-side).
+export const playerNameSchema = z
+  .string()
+  .min(3)
+  .max(20)
+  .regex(/^[a-zA-Z0-9_]+(?: [a-zA-Z0-9_]+)*$/);
+
 export const registerSchema = z.object({
-  email: z.string().email(),
+  email: z.string().email().max(254),
   password: z.string().min(8).max(128),
-  playerName: z.string().min(3).max(20).regex(/^[a-zA-Z0-9_ ]+$/),
+  playerName: playerNameSchema,
   worldId: z.string().uuid().optional(), // omitted = newest open world
 });
 export type RegisterBody = z.infer<typeof registerSchema>;
 
 export const loginSchema = z.object({
-  email: z.string().email(),
-  password: z.string().min(1),
+  email: z.string().email().max(254),
+  password: z.string().min(1).max(128),
 });
 export type LoginBody = z.infer<typeof loginSchema>;
 
-export const refreshSchema = z.object({ refreshToken: z.string().min(1) });
+export const refreshSchema = z.object({ refreshToken: z.string().min(1).max(2048) });
 export type RefreshBody = z.infer<typeof refreshSchema>;
 
-export const pushTokenSchema = z.object({ expoPushToken: z.string().min(1) });
+export const logoutSchema = z.object({
+  refreshToken: z.string().min(1).max(2048),
+  everywhere: z.boolean().default(false), // true = revoke all sessions
+});
+export type LogoutBody = z.infer<typeof logoutSchema>;
+
+// Expo tokens look like ExponentPushToken[...]; anything huge is garbage.
+export const pushTokenSchema = z.object({ expoPushToken: z.string().min(1).max(200) });
 
 // ── Village / economy ────────────────────────────────────────────────────────
 
@@ -64,8 +79,9 @@ export const recallSupportSchema = z.object({
 // ── Map / reports / rankings ─────────────────────────────────────────────────
 
 export const mapQuerySchema = z.object({
-  x: z.coerce.number().int().min(0),
-  y: z.coerce.number().int().min(0),
+  // max world size is 1000 (adminCreateWorldSchema) — bound the coordinates too
+  x: z.coerce.number().int().min(0).max(10_000),
+  y: z.coerce.number().int().min(0).max(10_000),
   radius: z.coerce.number().int().min(1).max(15).default(8),
 });
 
@@ -96,14 +112,24 @@ export const inviteSchema = z.object({ playerName: z.string().min(3).max(20) });
 
 export const memberRoleSchema = z.object({ role: z.enum(["LEADER", "OFFICER", "MEMBER"]) });
 
-export const allianceMessageSchema = z.object({ body: z.string().min(1).max(500) });
+// Chat bodies: trimmed (whitespace-only rejected via min after trim), no
+// control characters other than newline/tab.
+export const chatBodySchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(500)
+  // eslint-disable-next-line no-control-regex
+  .regex(/^[^\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]*$/, "No control characters");
+
+export const allianceMessageSchema = z.object({ body: chatBodySchema });
 
 export const shareAttacksSchema = z.object({ shareIncomingAttacks: z.boolean() });
 
 // ── Worlds ───────────────────────────────────────────────────────────────────
 
 export const joinWorldSchema = z.object({
-  playerName: z.string().min(3).max(20).regex(/^[a-zA-Z0-9_ ]+$/),
+  playerName: playerNameSchema,
 });
 
 // ── Market / trading ─────────────────────────────────────────────────────────
@@ -132,7 +158,7 @@ export const sendResourcesSchema = z.object({
 
 // ── Events / world chat ──────────────────────────────────────────────────────
 
-export const worldMessageSchema = z.object({ body: z.string().min(1).max(500) });
+export const worldMessageSchema = z.object({ body: chatBodySchema });
 
 export const adminCreateEventSchema = z.object({
   type: z.enum(EVENT_TYPES),

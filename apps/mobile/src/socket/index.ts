@@ -98,6 +98,16 @@ export function connectSocket(qc: QueryClient) {
   socket.on("alliance:incoming-attack", () => void qc.invalidateQueries({ queryKey: ["war-room"] }));
   socket.on("alliance:member-joined", () => void qc.invalidateQueries({ queryKey: ["alliance"] }));
   socket.on("alliance:member-left", () => void qc.invalidateQueries({ queryKey: ["alliance"] }));
+  // previously unhandled — the server emits these but nothing refreshed, so
+  // e.g. a new invite only appeared after a manual refetch
+  socket.on("alliance:invited", () => void qc.invalidateQueries({ queryKey: ["invites"] }));
+  socket.on("alliance:joined", () => {
+    void qc.invalidateQueries({ queryKey: ["me"] });
+    void qc.invalidateQueries({ queryKey: ["alliance"] });
+    void qc.invalidateQueries({ queryKey: ["invites"] });
+  });
+  socket.on("alliance:village-lost", () => void qc.invalidateQueries({ queryKey: ["alliance"] }));
+  socket.on("alliance:village-captured", () => void qc.invalidateQueries({ queryKey: ["alliance"] }));
 
   return socket;
 }

@@ -1,4 +1,5 @@
 import {
+  LUCK_RANGE,
   UNITS,
   computeLoot,
   resolveBattle,
@@ -292,26 +293,50 @@ async function resolveArrival(commandId: string) {
     });
     const defenderUnits = unitsToCounts(defenderStacks);
     const wallLevel = target.buildings.WALL;
-    const luck = (Math.random() * 2 - 1) * 0.15;
+    const luck = (Math.random() * 2 - 1) * LUCK_RANGE; // shared constant, not a copy
     const battle = resolveBattle(attackerUnits, defenderUnits, wallLevel, luck);
 
-    // apply defender losses per stack (same fraction across all stacks/types)
-    const defLossFraction = battle.attackerWon
-      ? 1
-      : battle.defPower > 0
-        ? Math.pow(battle.ratio, 1.5)
-        : 0;
+    // Apply the EXACT per-type losses shared computed (battle.defenderLosses —
+    // the same numbers the reports show), distributed across stacks by largest
+    // remainder. Recomputing the ratio^1.5 curve here and rounding per stack
+    // (the previous shape) could drift ±1 from the reported losses when a unit
+    // type was split across several support stacks.
     const supportLossByPlayer = new Map<string, UnitCounts>();
+    const stacksByType = new Map<string, typeof defenderStacks>();
     for (const stack of defenderStacks) {
-      const lost = Math.max(0, Math.round(stack.count * defLossFraction));
-      if (lost <= 0) continue;
-      if (lost >= stack.count) await tx.villageUnit.delete({ where: { id: stack.id } });
-      else await tx.villageUnit.update({ where: { id: stack.id }, data: { count: stack.count - lost } });
-      const supporterId = stack.supportFromVillage?.playerId;
-      if (supporterId && supporterId !== target.playerId) {
-        const cur = supportLossByPlayer.get(supporterId) ?? {};
-        cur[stack.unitType as UnitType] = (cur[stack.unitType as UnitType] ?? 0) + lost;
-        supportLossByPlayer.set(supporterId, cur);
+      const group = stacksByType.get(stack.unitType) ?? [];
+      group.push(stack);
+      stacksByType.set(stack.unitType, group);
+    }
+    for (const [unitType, group] of stacksByType) {
+      const totalLost = battle.defenderLosses[unitType as UnitType] ?? 0;
+      if (totalLost <= 0) continue;
+      const typeTotal = group.reduce((s, g) => s + g.count, 0);
+      // largest-remainder apportionment: floors first, then +1 to the largest
+      // fractional remainders until the type's losses are fully assigned
+      const shares = group.map((stack) => {
+        const exact = typeTotal > 0 ? (stack.count * totalLost) / typeTotal : 0;
+        return { stack, base: Math.min(stack.count, Math.floor(exact)), frac: exact % 1 };
+      });
+      let remaining = totalLost - shares.reduce((s, x) => s + x.base, 0);
+      shares.sort((a, b) => b.frac - a.frac);
+      for (const share of shares) {
+        if (remaining <= 0) break;
+        if (share.base < share.stack.count) {
+          share.base += 1;
+          remaining -= 1;
+        }
+      }
+      for (const { stack, base: lost } of shares) {
+        if (lost <= 0) continue;
+        if (lost >= stack.count) await tx.villageUnit.delete({ where: { id: stack.id } });
+        else await tx.villageUnit.update({ where: { id: stack.id }, data: { count: stack.count - lost } });
+        const supporterId = stack.supportFromVillage?.playerId;
+        if (supporterId && supporterId !== target.playerId) {
+          const cur = supportLossByPlayer.get(supporterId) ?? {};
+          cur[stack.unitType as UnitType] = (cur[stack.unitType as UnitType] ?? 0) + lost;
+          supportLossByPlayer.set(supporterId, cur);
+        }
       }
     }
 
@@ -543,7 +568,7 @@ export async function handleTradeArrive(shipmentId: string) {
         toVillage: { select: { id: true, name: true, playerId: true } },
       },
     });
-    await depositResources(shipment.toVillageId, {
+    const deposited = await depositResources(shipment.toVillageId, {
       wood: shipment.wood,
       clay: shipment.clay,
       iron: shipment.iron,
@@ -559,7 +584,17 @@ export async function handleTradeArrive(shipmentId: string) {
     fx.jobs.push({ name: "trade.return", entityId: shipmentId, delayMs: legMs });
 
     if (shipment.toVillage.playerId) {
-      const report = await createReport(shipment.toVillage.playerId, "TRADE", {
+      const lostTotal = deposited.lost.wood + deposited.lost.clay + deposited.lost.iron;
+      const deliveryPayload: {
+        kind: string;
+        from: string;
+        to: string;
+        wood: number;
+        clay: number;
+        iron: number;
+        at: string;
+        lostToCapacity?: { wood: number; clay: number; iron: number };
+      } = {
         kind: "delivery",
         from: shipment.fromVillage.name,
         to: shipment.toVillage.name,
@@ -567,7 +602,11 @@ export async function handleTradeArrive(shipmentId: string) {
         clay: Math.floor(shipment.clay),
         iron: Math.floor(shipment.iron),
         at: now().toISOString(),
-      }, tx);
+      };
+      // anything above warehouse capacity is destroyed — say so instead of
+      // letting the buyer believe they were shorted
+      if (lostTotal > 0) deliveryPayload.lostToCapacity = deposited.lost;
+      const report = await createReport(shipment.toVillage.playerId, "TRADE", deliveryPayload, tx);
       fx.emits.push({ playerId: shipment.toVillage.playerId, event: "report:new", payload: { reportId: report.id, type: "TRADE" } });
       fx.emits.push({ playerId: shipment.toVillage.playerId, event: "resources:sync", payload: { villageId: shipment.toVillageId } });
     }

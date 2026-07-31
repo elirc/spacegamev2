@@ -35,12 +35,12 @@ export async function queueTrain(
   if (village.buildings.BARRACKS < 1) {
     throw new GameError("REQUIREMENTS_UNMET", "Build a Barracks first");
   }
-  const unlock = UNIT_UNLOCK_BARRACKS[unitType] ?? 1;
+  const unlock = UNIT_UNLOCK_BARRACKS[unitType];
   if (village.buildings.BARRACKS < unlock) {
     throw new GameError("REQUIREMENTS_UNMET", `Requires Barracks level ${unlock}`);
   }
 
-  if (unitType === "NOBLE") {
+  if (UNITS[unitType].isNoble) {
     if (village.buildings.ACADEMY < 1) {
       throw new GameError("REQUIREMENTS_UNMET", "Requires an Academy");
     }

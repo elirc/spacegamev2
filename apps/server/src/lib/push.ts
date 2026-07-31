@@ -38,7 +38,13 @@ export async function pushToPlayer(
   const last = lastPushAt.get(key);
   if (last !== undefined && nowMs - last < THROTTLE_MS) return;
   lastPushAt.set(key, nowMs);
-  if (lastPushAt.size > 50_000) lastPushAt.clear(); // crude memory bound
+  // memory bound: evict only EXPIRED entries (a full clear() momentarily
+  // dropped all throttle state, letting a wave double-push everyone)
+  if (lastPushAt.size > 50_000) {
+    for (const [k, t] of lastPushAt) {
+      if (nowMs - t >= THROTTLE_MS) lastPushAt.delete(k);
+    }
+  }
 
   pending.push({ playerId, title, body, data });
   if (!flushTimer) {

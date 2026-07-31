@@ -182,6 +182,8 @@ export const useAllianceMessages = (id: string | null) =>
     initialPageParam: "",
     getNextPageParam: (last) => last.nextCursor,
     enabled: !!id,
+    // polling fallback mirroring world chat — socket is the fast path
+    refetchInterval: 30_000,
   });
 
 export const useSendAllianceMessage = (id: string | null) => {
@@ -357,6 +359,9 @@ export const useWorldChat = () =>
       }>(`/world-chat${pageParam ? `?cursor=${pageParam}` : ""}`),
     initialPageParam: "",
     getNextPageParam: (last) => last.nextCursor,
+    // polling fallback: socket "world:message" is the fast path, but with a
+    // dead socket new messages otherwise never appeared until manual refresh
+    refetchInterval: 30_000,
   });
 
 export const useSendWorldMessage = () => {

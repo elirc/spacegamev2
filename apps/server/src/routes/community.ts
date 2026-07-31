@@ -67,8 +67,12 @@ export function communityRoutes(app: FastifyInstance) {
     }
   });
 
-  // Join another world: fresh player + village there, becomes the active world
-  app.post<{ Params: { id: string } }>("/worlds/:id/join", async (req, reply) => {
+  // Join another world: fresh player + village there, becomes the active world.
+  // Rate-limited: each join spawns a village plus barbarian back-fill — one of
+  // the most expensive writes in the app.
+  app.post<{ Params: { id: string } }>("/worlds/:id/join", {
+    config: { rateLimit: { max: 3, timeWindow: "1 minute" } },
+  }, async (req, reply) => {
     try {
       const body = parse(joinWorldSchema, req.body);
       const world = await prisma.world.findUnique({ where: { id: req.params.id } });
@@ -79,8 +83,9 @@ export function communityRoutes(app: FastifyInstance) {
         where: { userId: req.userId, worldId: world.id },
       });
       if (existing) throw new GameError("ALREADY_JOINED", "You already play in this world");
+      // case-insensitive: "bob" may not visually impersonate "Bob"
       const nameTaken = await prisma.player.findFirst({
-        where: { worldId: world.id, name: body.playerName },
+        where: { worldId: world.id, name: { equals: body.playerName, mode: "insensitive" } },
       });
       if (nameTaken) throw new GameError("NAME_TAKEN", "Player name already taken in that world");
 
@@ -213,7 +218,11 @@ export function communityRoutes(app: FastifyInstance) {
           iron: body.iron,
         }),
       );
-      await scheduleGameJob("trade.arrive", result.shipment.id, result.delayMs);
+      // Post-commit: a Redis hiccup here must not surface as a 500 for a trade
+      // that already happened — the 60s reconcile sweep re-schedules it.
+      await scheduleGameJob("trade.arrive", result.shipment.id, result.delayMs).catch((err) =>
+        req.log.error({ err }, "trade.arrive scheduling failed; reconcile will recover"),
+      );
       return reply.code(201).send({ shipment: { id: result.shipment.id, arrivesAt: result.shipment.arrivesAt } });
     } catch (err) {
       return sendError(reply, err);
@@ -269,8 +278,13 @@ export function communityRoutes(app: FastifyInstance) {
       const result = await gameTx((tx) =>
         acceptOffer(tx, { playerId: req.playerId, offerId: req.params.offerId, villageId: body.villageId }),
       );
-      await scheduleGameJob("trade.arrive", result.payment.shipment.id, result.payment.delayMs);
-      await scheduleGameJob("trade.arrive", result.goods.shipment.id, result.goods.delayMs);
+      // Post-commit: scheduling failures are recovered by the reconcile sweep
+      await Promise.all([
+        scheduleGameJob("trade.arrive", result.payment.shipment.id, result.payment.delayMs),
+        scheduleGameJob("trade.arrive", result.goods.shipment.id, result.goods.delayMs),
+      ]).catch((err) =>
+        req.log.error({ err }, "trade.arrive scheduling failed; reconcile will recover"),
+      );
       return reply.send({
         ok: true,
         goodsArriveAt: result.goods.shipment.arrivesAt,
@@ -297,28 +311,31 @@ export function communityRoutes(app: FastifyInstance) {
           take: 3,
         }),
       ]);
-      const withStandings = [];
-      for (const event of [...current, ...recent]) {
-        const standings = await eventStandings(event.id, 10);
-        const myRow = standings.find((s) => s.playerId === req.playerId);
-        let myScore = myRow?.score ?? 0;
-        if (!myRow && event.status !== "SCHEDULED") {
-          const own = await prisma.eventScore.findUnique({
-            where: { eventId_playerId: { eventId: event.id, playerId: req.playerId } },
-          });
-          if (own) {
-            if (event.type === "POINTS_SPRINT") {
-              const me = await prisma.player.findUnique({
-                where: { id: req.playerId }, select: { points: true },
-              });
-              myScore = Math.max(0, (me?.points ?? 0) - own.baseline);
-            } else {
-              myScore = own.score;
+      // standings are DB-bounded top-10 queries now; run the (≤4) events in
+      // parallel instead of serially
+      const me = await prisma.player.findUnique({
+        where: { id: req.playerId },
+        select: { points: true },
+      });
+      const withStandings = await Promise.all(
+        [...current, ...recent].map(async (event) => {
+          const standings = await eventStandings(event.id, 10);
+          const myRow = standings.find((s) => s.playerId === req.playerId);
+          let myScore = myRow?.score ?? 0;
+          if (!myRow && event.status !== "SCHEDULED") {
+            const own = await prisma.eventScore.findUnique({
+              where: { eventId_playerId: { eventId: event.id, playerId: req.playerId } },
+            });
+            if (own) {
+              myScore =
+                event.type === "POINTS_SPRINT"
+                  ? Math.max(0, (me?.points ?? 0) - own.baseline)
+                  : own.score;
             }
           }
-        }
-        withStandings.push({ ...event, standings, myScore });
-      }
+          return { ...event, standings, myScore };
+        }),
+      );
       return reply.send({ events: withStandings, now: at.toISOString() });
     } catch (err) {
       return sendError(reply, err);
@@ -327,6 +344,14 @@ export function communityRoutes(app: FastifyInstance) {
 
   app.get<{ Params: { id: string } }>("/events/:id/standings", async (req, reply) => {
     try {
+      // world-scoped like every other read — no cross-world enumeration
+      const event = await prisma.event.findUnique({
+        where: { id: req.params.id },
+        select: { worldId: true },
+      });
+      if (!event || event.worldId !== req.worldId) {
+        throw new GameError("NOT_FOUND", "Event not found");
+      }
       const standings = await eventStandings(req.params.id, 25);
       return reply.send({ standings });
     } catch (err) {

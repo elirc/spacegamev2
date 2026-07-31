@@ -1,6 +1,10 @@
 import { PrismaClient, Prisma } from "@prisma/client";
+import { env } from "./env";
 
-export const prisma = new PrismaClient();
+// Pass the resolved URL explicitly — Prisma reads process.env.DATABASE_URL
+// directly and ignores env.ts's localhost fallback, which made the server
+// (and the integration suites' infra ping) fail silently without a .env file.
+export const prisma = new PrismaClient({ datasourceUrl: env.DATABASE_URL });
 
 /** The transaction client type used by every service helper. */
 export type Tx = Prisma.TransactionClient;

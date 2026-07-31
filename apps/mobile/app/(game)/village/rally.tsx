@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Alert, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { router } from "expo-router";
 import {
+  UNITS,
   slowestSpeed,
   totalCarry,
   travelTimeMs,
@@ -183,7 +184,7 @@ export default function RallyScreen() {
           <Text style={{ color: colors.textDim }}>No troops at home.</Text>
         )}
         {Object.entries(garrison).map(([type, available]) => {
-          const isNoble = type === "NOBLE";
+          const isNoble = UNITS[type as UnitType]?.isNoble ?? false;
           const disabled = kind === "SCOUT" ? type !== "SCOUT" : isNoble && kind !== "ATTACK";
           return (
             <Row key={type} style={{ marginBottom: spacing.sm, opacity: disabled ? 0.4 : 1 }}>

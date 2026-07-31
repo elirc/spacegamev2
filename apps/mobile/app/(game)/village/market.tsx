@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { ScrollView, Text, TextInput, View } from "react-native";
+import { MAX_TRADE_RATIO } from "@warband/shared";
 import {
   useAcceptOffer,
   useCancelOffer,
@@ -188,7 +189,7 @@ export default function MarketScreen() {
             }}
           />
         </View>
-        <DisabledReason reason="Goods are escrowed while the offer is open · max 3:1 value ratio" />
+        <DisabledReason reason={`Goods are escrowed while the offer is open · max ${MAX_TRADE_RATIO}:1 value ratio`} />
       </Card>
 
       {/* my open offers */}

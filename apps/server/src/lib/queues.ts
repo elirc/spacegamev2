@@ -21,8 +21,10 @@ export interface GameJobData {
 export const gameQueue = new Queue<GameJobData>(GAME_QUEUE, {
   connection: redisConnection,
   defaultJobOptions: {
-    removeOnComplete: 1000,
-    removeOnFail: 5000,
+    // count AND age bounds — count-only retention kept stale payloads forever
+    // on a quiet queue
+    removeOnComplete: { count: 1000, age: 24 * 3600 },
+    removeOnFail: { count: 5000, age: 7 * 24 * 3600 },
     attempts: 3,
     backoff: { type: "exponential", delay: 2000 },
   },

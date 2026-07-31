@@ -84,8 +84,6 @@ export interface UnitStats {
   cost: Resources;
   /** base training seconds at Barracks 0, world speed 1 */
   baseTrainSec: number;
-  /** minimum Barracks level required to train */
-  requiresBarracks: number;
   /** true for units consumed by conquest rules (noble) */
   isNoble?: boolean;
 }

@@ -12,13 +12,27 @@ import { adminRoutes } from "./routes/admin";
 
 /** Build the Fastify app (no listen, no workers) — shared by boot and tests. */
 export async function buildApp(options: { logger?: boolean } = {}) {
-  const app = Fastify({ logger: options.logger ?? env.NODE_ENV === "development" });
-  await app.register(cors, { origin: true });
-  // Per-IP limits, enabled per-route via config.rateLimit (auth endpoints:
-  // argon2 burns real CPU and register spawns villages — the cheapest DoS in
-  // the app). Skipped under test so the integration suite can hammer freely.
+  const app = Fastify({
+    logger: options.logger ?? env.NODE_ENV === "development",
+    // Behind a proxy/LB every client shares the proxy IP, so "per-IP" limits
+    // either lock everyone out together or do nothing. Opt-in via env because
+    // trusting X-Forwarded-For while directly exposed lets clients spoof IPs.
+    trustProxy: env.TRUST_PROXY,
+  });
+  await app.register(cors, { origin: env.CORS_ORIGINS ?? true });
+  // Per-IP limits: a modest global ceiling on every route (Redis-backed so it
+  // survives restarts and holds across instances), plus stricter per-route
+  // overrides via config.rateLimit (auth endpoints: argon2 burns real CPU and
+  // register/world-join spawn villages — the cheapest DoS in the app).
+  // Skipped under test so the integration suite can hammer freely.
   if (env.NODE_ENV !== "test") {
-    await app.register(rateLimit, { global: false });
+    const { redisConnection } = await import("./lib/redis");
+    await app.register(rateLimit, {
+      global: true,
+      max: 300,
+      timeWindow: "1 minute",
+      redis: redisConnection,
+    });
   }
 
   app.get("/health", async () => ({ ok: true, now: new Date().toISOString() }));

@@ -2,6 +2,7 @@ import { STARTING_BUILDINGS, villagePoints } from "@warband/shared";
 import { prisma, type Tx } from "../lib/prisma";
 import { env } from "../lib/env";
 import { now, addMs } from "../lib/time";
+import { GameError } from "./economy";
 
 export const BARB_DENSITY = 0.3; // ~30% of tiles occupied near spawns (Doc 01 §2.6)
 export const PROTECTION_HOURS = 72; // beginner protection (Doc 01 §2.6)
@@ -73,7 +74,8 @@ async function findFreeTileNear(tx: Tx, worldId: string, size: number, cx: numbe
       if (await isFree(tx, worldId, x, y)) return { x, y };
     }
   }
-  throw new Error("No free tile found near spawn point");
+  // GameError → clean 4xx ("world is full") instead of a 500 on a packed map
+  throw new GameError("WORLD_FULL", "No free tile found — this world is full");
 }
 
 /**

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
@@ -21,7 +21,6 @@ function onAppStateChange(status: AppStateStatus) {
 
 export default function RootLayout() {
   const { hydrate, hydrated, accessToken } = useSession();
-  const [socketReady, setSocketReady] = useState(false);
 
   useEffect(() => {
     void hydrate();
@@ -34,10 +33,8 @@ export default function RootLayout() {
       // no-op on token refresh while a socket exists (only updates its auth);
       // creates a socket on login / when none exists
       connectSocket(queryClient);
-      setSocketReady(true);
     } else {
       disconnectSocket();
-      setSocketReady(false);
       // isolate accounts: a later login must never see this account's cache
       queryClient.clear();
       useGame.getState().reset();
@@ -45,7 +42,6 @@ export default function RootLayout() {
   }, [accessToken]);
   // tear the socket down only when the app root unmounts, not on every token change
   useEffect(() => () => disconnectSocket(), []);
-  void socketReady;
 
   if (!hydrated) return <View style={{ flex: 1, backgroundColor: colors.bg }} />;
 

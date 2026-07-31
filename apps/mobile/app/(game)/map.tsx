@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Modal, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { router } from "expo-router";
-import { UNITS, distance, type UnitType } from "@warband/shared";
+import { UNITS, distance, travelTimeMs, type UnitType } from "@warband/shared";
 import { useMap, useVillage } from "../../src/api/hooks";
 import type { MapVillage } from "../../src/api/types";
 import { useGame } from "../../src/stores/game";
@@ -132,9 +132,15 @@ export default function MapScreen() {
               </Text>
               <Card>
                 {(Object.keys(UNITS) as UnitType[]).map((t) => {
+                  // shared travelTimeMs — same rounding as the server, so the
+                  // preview tracks any future formula change
                   const mins =
-                    distance({ x: home.x, y: home.y }, { x: selected.x, y: selected.y }) *
-                    UNITS[t].speedMinPerTile / home.worldSpeed;
+                    travelTimeMs(
+                      { x: home.x, y: home.y },
+                      { x: selected.x, y: selected.y },
+                      UNITS[t].speedMinPerTile,
+                      home.worldSpeed,
+                    ) / 60_000;
                   const h = Math.floor(mins / 60);
                   const m = Math.round(mins % 60);
                   return (

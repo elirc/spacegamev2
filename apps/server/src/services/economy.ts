@@ -196,6 +196,11 @@ export async function spendResources(
   cost: Resources,
   tx: Tx,
 ): Promise<SettledVillage> {
+  // Defense-in-depth: a negative cost would MINT resources. Unreachable via
+  // HTTP (zod min(0)) but internal callers get no such guarantee.
+  if (cost.wood < 0 || cost.clay < 0 || cost.iron < 0) {
+    throw new GameError("BAD_AMOUNT", "Negative cost");
+  }
   const village = await settleResources(villageId, tx);
   if (village.wood < cost.wood || village.clay < cost.clay || village.iron < cost.iron) {
     throw new GameError("INSUFFICIENT_RESOURCES", "Not enough resources");
@@ -207,19 +212,28 @@ export async function spendResources(
   return { ...village, wood, clay, iron };
 }
 
-/** Deposit resources (loot returns, refunds), capped at warehouse capacity. */
+/**
+ * Deposit resources (loot returns, refunds), capped at warehouse capacity.
+ * `lost` reports what the cap destroyed so callers can surface it (a trade
+ * delivery silently evaporating above cap looked like theft to the buyer).
+ */
 export async function depositResources(
   villageId: string,
   amount: Resources,
   tx: Tx,
-): Promise<SettledVillage> {
+): Promise<SettledVillage & { lost: Resources }> {
   const village = await settleResources(villageId, tx);
   const cap = warehouseCapacity(village.buildings.WAREHOUSE);
   const wood = Math.min(cap, village.wood + Math.max(0, amount.wood));
   const clay = Math.min(cap, village.clay + Math.max(0, amount.clay));
   const iron = Math.min(cap, village.iron + Math.max(0, amount.iron));
+  const lost = {
+    wood: Math.round(village.wood + Math.max(0, amount.wood) - wood),
+    clay: Math.round(village.clay + Math.max(0, amount.clay) - clay),
+    iron: Math.round(village.iron + Math.max(0, amount.iron) - iron),
+  };
   await tx.village.update({ where: { id: villageId }, data: { wood, clay, iron } });
-  return { ...village, wood, clay, iron };
+  return { ...village, wood, clay, iron, lost };
 }
 
 /**

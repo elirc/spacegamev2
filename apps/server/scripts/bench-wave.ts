@@ -81,6 +81,19 @@ async function main() {
   if (env.NODE_ENV === "production") {
     throw new Error("bench-wave seeds and deletes data — refusing to run in production");
   }
+  // NODE_ENV defaults to "development", so that guard alone lets a shell
+  // pointed at a real DATABASE_URL sail through. This script OBLITERATES the
+  // shared game queue (a live dev server's timers included) and seeds/deletes
+  // rows — require an explicit opt-in and a local database.
+  if (process.env.BENCH !== "1") {
+    throw new Error(
+      "bench-wave wipes the game queue and writes to the DB — set BENCH=1 to confirm",
+    );
+  }
+  const dbHost = new URL(env.DATABASE_URL).hostname;
+  if (dbHost !== "localhost" && dbHost !== "127.0.0.1" && dbHost !== "::1") {
+    throw new Error(`bench-wave refuses non-localhost DATABASE_URL (host=${dbHost})`);
+  }
   console.log(
     `wave=${WAVE_SIZE} targets=${TARGETS} worker concurrency=${env.WORKER_CONCURRENCY}`,
   );

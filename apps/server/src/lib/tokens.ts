@@ -9,26 +9,32 @@ export interface AccessPayload {
 export interface RefreshPayload {
   sub: string;
   type: "refresh";
+  jti: string; // matches a RefreshToken row; rotation deletes it on use
 }
+
+export const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 export const signAccessToken = (userId: string, role: string) =>
   jwt.sign({ sub: userId, role, type: "access" } as object, env.JWT_SECRET, {
     expiresIn: "15m",
   });
 
-export const signRefreshToken = (userId: string) =>
+export const signRefreshToken = (userId: string, jti: string) =>
   jwt.sign({ sub: userId, type: "refresh" } as object, env.JWT_REFRESH_SECRET, {
     expiresIn: "30d",
+    jwtid: jti,
   });
 
 export const verifyAccessToken = (token: string): AccessPayload => {
-  const payload = jwt.verify(token, env.JWT_SECRET) as AccessPayload;
+  // pin the algorithm — never trust the token header's alg claim
+  const payload = jwt.verify(token, env.JWT_SECRET, { algorithms: ["HS256"] }) as AccessPayload;
   if (payload.type !== "access") throw new Error("wrong token type");
   return payload;
 };
 
 export const verifyRefreshToken = (token: string): RefreshPayload => {
-  const payload = jwt.verify(token, env.JWT_REFRESH_SECRET) as RefreshPayload;
+  const payload = jwt.verify(token, env.JWT_REFRESH_SECRET, { algorithms: ["HS256"] }) as RefreshPayload;
   if (payload.type !== "refresh") throw new Error("wrong token type");
+  if (!payload.jti) throw new Error("missing jti"); // pre-rotation legacy token
   return payload;
 };

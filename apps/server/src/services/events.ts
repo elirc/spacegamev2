@@ -76,34 +76,33 @@ export async function handleEventStart(eventId: string) {
   return event;
 }
 
-/** Live standings (top N + the asking player's own row). */
-export async function eventStandings(eventId: string, limit = 10) {
-  const event = await prisma.event.findUniqueOrThrow({ where: { id: eventId } });
+/** Live standings (top N). Accepts a tx so event.end can read inside its own. */
+export async function eventStandings(eventId: string, limit = 10, db: Tx | typeof prisma = prisma) {
+  const event = await db.event.findUniqueOrThrow({ where: { id: eventId } });
   if (event.type === "POINTS_SPRINT") {
-    const scores = await prisma.eventScore.findMany({
-      where: { eventId },
-      select: { playerId: true, baseline: true },
-    });
-    const players = await prisma.player.findMany({
-      where: { id: { in: scores.map((s) => s.playerId) } },
-      select: { id: true, name: true, points: true },
-    });
-    const byId = new Map(players.map((p) => [p.id, p]));
-    return scores
-      .map((s) => ({
-        playerId: s.playerId,
-        name: byId.get(s.playerId)?.name ?? "?",
-        score: Math.max(0, (byId.get(s.playerId)?.points ?? 0) - s.baseline),
-      }))
-      .sort((a, b) => b.score - a.score)
-      .slice(0, limit);
+    // DB-side join + sort + limit. The previous implementation loaded EVERY
+    // EventScore row and EVERY matching player into JS per request — on a
+    // populated world that was thousands of rows for a top-10 view, and
+    // GET /events made it the cheapest DB-amplification DoS in the app.
+    const rows = await db.$queryRaw<
+      { playerId: string; name: string; score: number }[]
+    >`
+      SELECT es."playerId",
+             p."name",
+             GREATEST(0, p."points" - es."baseline")::int AS score
+      FROM "EventScore" es
+      JOIN "Player" p ON p."id" = es."playerId"
+      WHERE es."eventId" = ${eventId}
+      ORDER BY (p."points" - es."baseline") DESC, es."playerId"
+      LIMIT ${limit}`;
+    return rows.map((r) => ({ playerId: r.playerId, name: r.name, score: r.score }));
   }
-  const scores = await prisma.eventScore.findMany({
+  const scores = await db.eventScore.findMany({
     where: { eventId, score: { gt: 0 } },
     orderBy: { score: "desc" },
     take: limit,
   });
-  const players = await prisma.player.findMany({
+  const players = await db.player.findMany({
     where: { id: { in: scores.map((s) => s.playerId) } },
     select: { id: true, name: true },
   });
@@ -121,25 +120,30 @@ export async function eventStandings(eventId: string, limit = 10) {
  * to every ranked participant.
  */
 export async function handleEventEnd(eventId: string) {
-  const claimed = await prisma.event.updateMany({
-    where: { id: eventId, status: "ACTIVE" },
-    data: { status: "FINISHED" },
-  });
-  if (claimed.count === 0) return null;
-  const event = await prisma.event.findUniqueOrThrow({ where: { id: eventId } });
-  const standings = await eventStandings(eventId, 3);
+  // The FINISHED claim, prize deposits, badge, and reports all commit in ONE
+  // transaction. Claiming outside it (the previous shape) meant a crash after
+  // the claim permanently lost the payouts — the idempotency check would see
+  // FINISHED on retry and do nothing.
+  const result = await gameTx(async (tx) => {
+    const claimed = await tx.event.updateMany({
+      where: { id: eventId, status: "ACTIVE" },
+      data: { status: "FINISHED" },
+    });
+    if (claimed.count === 0) return null;
+    const event = await tx.event.findUniqueOrThrow({ where: { id: eventId } });
+    const standings = await eventStandings(eventId, 3, tx);
 
-  const shares = [0.5, 0.3, 0.2];
-  for (let i = 0; i < standings.length; i++) {
-    const row = standings[i];
-    if (row.score <= 0) continue;
-    const share = shares[i] ?? 0;
-    const prize = {
-      wood: Math.floor(event.prizeWood * share),
-      clay: Math.floor(event.prizeClay * share),
-      iron: Math.floor(event.prizeIron * share),
-    };
-    const report = await gameTx(async (tx) => {
+    const shares = [0.5, 0.3, 0.2];
+    const notifications: { playerId: string; report: Awaited<ReturnType<typeof createReport>>; place: number }[] = [];
+    for (let i = 0; i < standings.length; i++) {
+      const row = standings[i];
+      if (row.score <= 0) continue;
+      const share = shares[i] ?? 0;
+      const prize = {
+        wood: Math.floor(event.prizeWood * share),
+        clay: Math.floor(event.prizeClay * share),
+        iron: Math.floor(event.prizeIron * share),
+      };
       const village = await tx.village.findFirst({
         where: { playerId: row.playerId },
         select: { id: true },
@@ -156,20 +160,26 @@ export async function handleEventEnd(eventId: string) {
           },
         });
       }
-      return createReport(row.playerId, "SYSTEM", {
+      const report = await createReport(row.playerId, "SYSTEM", {
         kind: "event-result",
         title: `${event.title} — you placed #${i + 1}!`,
         body: `Final score: ${Math.floor(row.score)}. Prize delivered: 🪵${prize.wood} 🧱${prize.clay} ⛏️${prize.iron}${i === 0 ? " — and a permanent winner badge!" : ""}`,
         eventId,
         place: i + 1,
       }, tx);
-    });
-    notifyReport(row.playerId, report, {
+      notifications.push({ playerId: row.playerId, report, place: i + 1 });
+    }
+    return { event, notifications };
+  });
+  if (!result) return null;
+  // side effects only after commit
+  for (const n of result.notifications) {
+    notifyReport(n.playerId, n.report, {
       title: "Event finished!",
-      body: `${event.title}: you placed #${i + 1}`,
+      body: `${result.event.title}: you placed #${n.place}`,
     });
   }
-  return event;
+  return result.event;
 }
 
 /**

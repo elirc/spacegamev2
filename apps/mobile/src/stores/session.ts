@@ -38,9 +38,20 @@ export const useSession = create<SessionState>((set, get) => ({
   },
 
   logout: async () => {
+    const { refreshToken } = get();
     set({ accessToken: null, refreshToken: null, playerId: null });
     await SecureStore.deleteItemAsync("accessToken");
     await SecureStore.deleteItemAsync("refreshToken");
     await SecureStore.deleteItemAsync("playerId");
+    // best-effort server-side revocation of the long-lived credential —
+    // local logout must never block on the network
+    if (refreshToken) {
+      const base = process.env.EXPO_PUBLIC_API_URL ?? "http://localhost:3000";
+      void fetch(`${base}/auth/logout`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refreshToken }),
+      }).catch(() => undefined);
+    }
   },
 }));

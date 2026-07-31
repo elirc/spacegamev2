@@ -37,6 +37,9 @@ export function adminRoutes(app: FastifyInstance) {
         where: { id: player.userId },
         data: { bannedAt: new Date(), banReason: body.reason },
       });
+      // revoke all refresh tokens — bannedAt already blocks refresh, this is
+      // belt-and-braces if the ban is later lifted by direct DB edit
+      await prisma.refreshToken.deleteMany({ where: { userId: player.userId } });
       // handshake rejects banned users from now on; kill live sockets too
       const players = await prisma.player.findMany({
         where: { userId: player.userId },
@@ -166,6 +169,23 @@ export function adminRoutes(app: FastifyInstance) {
       const news = await prisma.newsCard.create({ data: body });
       await audit(req.userId, "broadcast", body);
       return reply.send({ news });
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  // 6. Remove a world-chat message. WorldMessage.deletedAt existed and GET
+  // filtered on it, but nothing ever set it — admins had no way to remove
+  // abusive world-chat messages (alliance chat has officer deletion).
+  app.delete<{ Params: { id: string } }>("/admin/world-messages/:id", async (req, reply) => {
+    try {
+      const updated = await prisma.worldMessage.updateMany({
+        where: { id: req.params.id, deletedAt: null },
+        data: { deletedAt: new Date() },
+      });
+      if (updated.count === 0) throw new GameError("NOT_FOUND", "Message not found");
+      await audit(req.userId, "delete-world-message", { messageId: req.params.id });
+      return reply.send({ ok: true });
     } catch (err) {
       return sendError(reply, err);
     }

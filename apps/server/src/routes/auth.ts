@@ -1,17 +1,28 @@
 import argon2 from "argon2";
 import type { FastifyInstance } from "fastify";
-import { loginSchema, refreshSchema, registerSchema } from "@warband/shared";
+import { loginSchema, logoutSchema, refreshSchema, registerSchema } from "@warband/shared";
 import { gameTx, prisma } from "../lib/prisma";
-import { signAccessToken, signRefreshToken, verifyRefreshToken } from "../lib/tokens";
+import {
+  REFRESH_TOKEN_TTL_MS,
+  signAccessToken,
+  signRefreshToken,
+  verifyRefreshToken,
+} from "../lib/tokens";
 import { GameError } from "../services/economy";
 import { ensureWorld, spawnPlayerVillage } from "../services/worldgen";
 import { recomputePoints } from "../services/construction";
 import { parse, sendError } from "./helpers";
 
-const tokenPair = (userId: string, role: string) => ({
-  accessToken: signAccessToken(userId, role),
-  refreshToken: signRefreshToken(userId),
-});
+/** Issue an access/refresh pair, persisting the refresh token's jti. */
+const tokenPair = async (userId: string, role: string) => {
+  const row = await prisma.refreshToken.create({
+    data: { userId, expiresAt: new Date(Date.now() + REFRESH_TOKEN_TTL_MS) },
+  });
+  return {
+    accessToken: signAccessToken(userId, role),
+    refreshToken: signRefreshToken(userId, row.id),
+  };
+};
 
 // verified against on unknown-email logins so response time doesn't reveal
 // whether an email exists
@@ -41,8 +52,9 @@ export function authRoutes(app: FastifyInstance) {
             orderBy: { startedAt: "desc" },
           })) ?? (await ensureWorld());
       }
+      // case-insensitive: "bob" may not visually impersonate "Bob"
       const nameTaken = await prisma.player.findFirst({
-        where: { worldId: world.id, name: body.playerName },
+        where: { worldId: world.id, name: { equals: body.playerName, mode: "insensitive" } },
       });
       if (nameTaken) throw new GameError("NAME_TAKEN", "Player name already taken");
 
@@ -93,7 +105,7 @@ export function authRoutes(app: FastifyInstance) {
         data: { lastWorldId: world.id },
       });
       return reply.code(201).send({
-        ...tokenPair(result.user.id, result.user.role),
+        ...(await tokenPair(result.user.id, result.user.role)),
         player: {
           id: result.player.id,
           name: result.player.name,
@@ -115,13 +127,20 @@ export function authRoutes(app: FastifyInstance) {
         await argon2.verify(await dummyHash, body.password).catch(() => undefined);
         return reply.code(401).send({ code: "BAD_CREDENTIALS", message: "Invalid email or password" });
       }
-      if (!(await argon2.verify(user.passwordHash, body.password))) {
+      // .catch(false): deleted accounts store a non-PHC sentinel hash which
+      // makes argon2.verify throw — treat any unverifiable hash as a mismatch
+      // instead of a 500 (ban status is still only revealed after a correct
+      // password, preserving the no-enumeration property).
+      const passwordOk = await argon2
+        .verify(user.passwordHash, body.password)
+        .catch(() => false);
+      if (!passwordOk) {
         return reply.code(401).send({ code: "BAD_CREDENTIALS", message: "Invalid email or password" });
       }
       if (user.bannedAt) {
         return reply.code(403).send({ code: "BANNED", message: user.banReason ?? "Account banned" });
       }
-      return reply.send(tokenPair(user.id, user.role));
+      return reply.send(await tokenPair(user.id, user.role));
     } catch (err) {
       return sendError(reply, err);
     }
@@ -137,10 +156,42 @@ export function authRoutes(app: FastifyInstance) {
       if (!user || user.bannedAt) {
         return reply.code(401).send({ code: "UNAUTHORIZED", message: "Invalid refresh token" });
       }
-      return reply.send(tokenPair(user.id, user.role));
+      // Rotation: the jti must still exist and is deleted on use, so a token
+      // can only be redeemed once — a stolen refresh token dies as soon as
+      // either party refreshes. deleteMany's count doubles as the existence
+      // check (atomic under concurrent redemption of the same token).
+      const redeemed = await prisma.refreshToken.deleteMany({
+        where: { id: payload.jti, userId: user.id, expiresAt: { gt: new Date() } },
+      });
+      if (redeemed.count === 0) {
+        return reply.code(401).send({ code: "UNAUTHORIZED", message: "Invalid refresh token" });
+      }
+      // opportunistic cleanup of this user's expired rows
+      await prisma.refreshToken.deleteMany({
+        where: { userId: user.id, expiresAt: { lt: new Date() } },
+      });
+      return reply.send(await tokenPair(user.id, user.role));
     } catch (err) {
       if (err instanceof GameError) return sendError(reply, err);
       return reply.code(401).send({ code: "UNAUTHORIZED", message: "Invalid refresh token" });
+    }
+  });
+
+  // Revoke a refresh token (single session) or all of the user's sessions.
+  // Access tokens stay valid ≤15 min; this kills the long-lived credential.
+  app.post("/auth/logout", async (req, reply) => {
+    try {
+      const body = parse(logoutSchema, req.body);
+      const payload = verifyRefreshToken(body.refreshToken);
+      if (body.everywhere) {
+        await prisma.refreshToken.deleteMany({ where: { userId: payload.sub } });
+      } else {
+        await prisma.refreshToken.deleteMany({ where: { id: payload.jti, userId: payload.sub } });
+      }
+      return reply.code(204).send();
+    } catch {
+      // invalid/expired token → nothing to revoke; don't leak validity
+      return reply.code(204).send();
     }
   });
 }

@@ -1,4 +1,5 @@
 import {
+  MAX_OPEN_OFFERS_PER_VILLAGE,
   MERCHANT_CARRY,
   MERCHANT_SPEED_MIN_PER_TILE,
   merchantsForLevel,
@@ -17,13 +18,31 @@ import {
   type SettledVillage,
 } from "./economy";
 
-/** Merchants at home = market capacity − merchants out on any leg of a trip. */
+/**
+ * Merchants at home = market capacity − merchants out on any leg of a trip
+ * − merchants reserved by OPEN offers. The reservation closes the exploit
+ * where any number of offers could be posted from one village (each passing
+ * the free-merchant check) and all ship simultaneously on accept, driving the
+ * village's merchants-in-flight far past capacity (measured: 6-merchant
+ * village → 30 in flight).
+ */
 export async function availableMerchants(villageId: string, marketLevel: number, tx: Tx) {
-  const out = await tx.tradeShipment.aggregate({
-    where: { homeVillageId: villageId, status: { not: "DONE" } },
-    _sum: { merchantCount: true },
-  });
-  return merchantsForLevel(marketLevel) - (out._sum.merchantCount ?? 0);
+  const [out, openOffers] = await Promise.all([
+    tx.tradeShipment.aggregate({
+      where: { homeVillageId: villageId, status: { not: "DONE" } },
+      _sum: { merchantCount: true },
+    }),
+    tx.tradeOffer.findMany({
+      where: { villageId, status: "OPEN" },
+      select: { offerWood: true, offerClay: true, offerIron: true },
+    }),
+  ]);
+  // per-offer ceil — each offer ships as its own convoy when accepted
+  const reserved = openOffers.reduce(
+    (sum, o) => sum + merchantsNeeded(o.offerWood + o.offerClay + o.offerIron),
+    0,
+  );
+  return merchantsForLevel(marketLevel) - (out._sum.merchantCount ?? 0) - reserved;
 }
 
 /**
@@ -141,8 +160,18 @@ export async function createOffer(
   if (village.playerId !== params.playerId) throw new GameError("FORBIDDEN", "Not your village");
   requireMarket(village);
 
-  // escrow: offering merchants are reserved only when the offer is accepted,
-  // but the goods leave the warehouse now so they can't be double-spent
+  // cap open offers per village — merchants reserved below already bound the
+  // economics, this bounds the DB rows / market-listing noise
+  const openCount = await tx.tradeOffer.count({
+    where: { villageId: village.id, status: "OPEN" },
+  });
+  if (openCount >= MAX_OPEN_OFFERS_PER_VILLAGE) {
+    throw new GameError("TOO_MANY_OFFERS", `Max ${MAX_OPEN_OFFERS_PER_VILLAGE} open offers per village`);
+  }
+
+  // escrow: goods leave the warehouse now so they can't be double-spent, and
+  // the merchants to carry them are RESERVED now (availableMerchants counts
+  // open offers) so accepts can never oversubscribe the village's merchants
   const needed = merchantsNeeded(offerTotal);
   const free = await availableMerchants(village.id, village.buildings.MARKET, tx);
   if (needed > free) {
@@ -164,7 +193,13 @@ export async function createOffer(
   });
 }
 
-/** Cancel an open offer → escrow returns instantly (goods never left town). */
+/**
+ * Cancel an open offer → escrow returns instantly (goods never left town).
+ * Ownership is checked against the village's CURRENT owner: escrow belongs to
+ * the village, so conquest transfers it with everything else — same semantics
+ * as loot/warehouse contents (deliberate; revisit if escrow should die with
+ * the old owner instead).
+ */
 export async function cancelOffer(tx: Tx, offerId: string, playerId: string) {
   const offer = await tx.tradeOffer.findUnique({
     where: { id: offerId },

@@ -16,7 +16,6 @@ export const UNITS: Record<UnitType, UnitStats> = {
     class: "infantry",
     cost: { wood: 50, clay: 30, iron: 10 },
     baseTrainSec: 600,
-    requiresBarracks: 1,
   },
   SWORD: {
     attack: 25,
@@ -28,7 +27,6 @@ export const UNITS: Record<UnitType, UnitStats> = {
     class: "infantry",
     cost: { wood: 30, clay: 30, iron: 70 },
     baseTrainSec: 900,
-    requiresBarracks: 3,
   },
   AXE: {
     attack: 40,
@@ -40,7 +38,6 @@ export const UNITS: Record<UnitType, UnitStats> = {
     class: "infantry",
     cost: { wood: 60, clay: 30, iron: 40 },
     baseTrainSec: 780,
-    requiresBarracks: 5,
   },
   SCOUT: {
     attack: 0,
@@ -52,7 +49,6 @@ export const UNITS: Record<UnitType, UnitStats> = {
     class: "cavalry",
     cost: { wood: 50, clay: 50, iron: 20 },
     baseTrainSec: 450,
-    requiresBarracks: 7,
   },
   LIGHT_CAV: {
     attack: 130,
@@ -64,7 +60,6 @@ export const UNITS: Record<UnitType, UnitStats> = {
     class: "cavalry",
     cost: { wood: 125, clay: 100, iron: 250 },
     baseTrainSec: 1200,
-    requiresBarracks: 10,
   },
   // Doc 03 §2.2 — slowest unit in the game; +1 gold coin handled in conquest config
   NOBLE: {
@@ -78,7 +73,6 @@ export const UNITS: Record<UnitType, UnitStats> = {
     cost: { wood: 40000, clay: 50000, iron: 60000 },
     // SPEC-GAP: noble train time unspecified; 3h chosen
     baseTrainSec: 10800,
-    requiresBarracks: 15,
     isNoble: true,
   },
 };

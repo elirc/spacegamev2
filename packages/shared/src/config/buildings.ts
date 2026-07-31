@@ -1,4 +1,4 @@
-import type { BuildingConfig, BuildingType } from "../types";
+import type { BuildingConfig, BuildingType, UnitType } from "../types";
 
 // Max levels, effects and the Academy's cost/requirements come from
 // Doc 01 §2.3 and Doc 03 §2.1. Base costs, base times and point values are
@@ -94,8 +94,13 @@ export const STARTING_BUILDINGS: BuildingType[] = [
   "WAREHOUSE",
 ];
 
-/** Barracks unlocks units by level (Doc 01 §2.3 "Units by level"). SPEC-GAP: exact levels chosen. */
-export const UNIT_UNLOCK_BARRACKS: Record<string, number> = {
+/**
+ * Barracks unlocks units by level (Doc 01 §2.3 "Units by level"). SPEC-GAP:
+ * exact levels chosen. Single source of truth — typed per UnitType so call
+ * sites don't need `?? 1` fallbacks (the old `Record<string, number>` typing
+ * forced them, and UnitStats.requiresBarracks duplicated these values unused).
+ */
+export const UNIT_UNLOCK_BARRACKS: Record<UnitType, number> = {
   SPEAR: 1,
   SWORD: 3,
   AXE: 5,

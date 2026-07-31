@@ -192,23 +192,21 @@ export function miscRoutes(app: FastifyInstance) {
           nextCursor: hasMore ? String(offset + query.limit) : null,
         });
       }
-      const alliances = await prisma.alliance.findMany({
-        where: { worldId: me.worldId },
-        select: {
-          id: true, tag: true, name: true,
-          members: { select: { points: true } },
-        },
-      });
-      const ranked = alliances
-        .map((a) => ({
-          id: a.id,
-          tag: a.tag,
-          name: a.name,
-          members: a.members.length,
-          points: a.members.reduce((s, m) => s + m.points, 0),
-        }))
-        .sort((a, b) => b.points - a.points)
-        .slice(offset, offset + query.limit + 1);
+      // Aggregate + sort + paginate in the DB — the previous version loaded
+      // every alliance with every member's points and ranked in JS, so `limit`
+      // never bounded the query work.
+      const ranked = await prisma.$queryRaw<
+        { id: string; tag: string; name: string; members: number; points: number }[]
+      >`
+        SELECT a."id", a."tag", a."name",
+               COUNT(p."id")::int AS members,
+               COALESCE(SUM(p."points"), 0)::int AS points
+        FROM "Alliance" a
+        LEFT JOIN "Player" p ON p."allianceId" = a."id"
+        WHERE a."worldId" = ${me.worldId}
+        GROUP BY a."id"
+        ORDER BY points DESC, a."tag" ASC
+        OFFSET ${offset} LIMIT ${query.limit + 1}`;
       const hasMore = ranked.length > query.limit;
       const page = hasMore ? ranked.slice(0, query.limit) : ranked;
       return reply.send({
@@ -222,25 +220,43 @@ export function miscRoutes(app: FastifyInstance) {
 
   // News cards (Doc 05 §3/§4)
   app.get("/news", async (_req, reply) => {
-    const news = await prisma.newsCard.findMany({
-      orderBy: { createdAt: "desc" },
-      take: 10,
-    });
-    return reply.send({ news });
+    try {
+      const news = await prisma.newsCard.findMany({
+        orderBy: { createdAt: "desc" },
+        take: 10,
+      });
+      return reply.send({ news });
+    } catch (err) {
+      return sendError(reply, err);
+    }
   });
 
   // Account deletion (store requirement, Doc 05 §7; villages → barbarian per Doc 03 §5)
   app.delete("/account", async (req, reply) => {
     try {
       await gameTx(async (tx) => {
-        await tx.village.updateMany({
-          where: { playerId: req.playerId },
-          data: { playerId: null },
+        // Deletion covers EVERY world the user plays in, not just the active
+        // one, and anonymizes the public-facing player rows too (profiles and
+        // rankings would otherwise keep showing the old name/points forever).
+        const players = await tx.player.findMany({
+          where: { userId: req.userId },
+          select: { id: true },
         });
-        await tx.player.update({
-          where: { id: req.playerId },
-          data: { allianceId: null, points: 0 },
-        });
+        for (const p of players) {
+          await tx.village.updateMany({
+            where: { playerId: p.id },
+            data: { playerId: null },
+          });
+          await tx.player.update({
+            where: { id: p.id },
+            data: {
+              allianceId: null,
+              points: 0,
+              name: `Deleted-${p.id.slice(0, 8)}`,
+              shareIncomingAttacks: false,
+            },
+          });
+        }
         await tx.user.update({
           where: { id: req.userId },
           data: {
@@ -251,6 +267,7 @@ export function miscRoutes(app: FastifyInstance) {
             banReason: "Account deleted by user",
           },
         });
+        await tx.refreshToken.deleteMany({ where: { userId: req.userId } });
       });
       // the handshake now rejects this user — drop any live sockets too
       disconnectPlayerSockets(req.playerId);

@@ -129,22 +129,21 @@ export function allianceRoutes(app: FastifyInstance) {
         where: { id: req.playerId },
         select: { worldId: true },
       });
-      const alliances = await prisma.alliance.findMany({
-        where: { worldId: me.worldId },
-        select: {
-          id: true, tag: true, name: true,
-          members: { select: { points: true } },
-        },
-      });
-      return reply.send({
-        alliances: alliances
-          .map((a) => ({
-            id: a.id, tag: a.tag, name: a.name,
-            members: a.members.length,
-            points: a.members.reduce((s, m) => s + m.points, 0),
-          }))
-          .sort((a, b) => b.points - a.points),
-      });
+      // DB-side aggregate — the previous version loaded every member row of
+      // every alliance in the world into JS per request
+      const alliances = await prisma.$queryRaw<
+        { id: string; tag: string; name: string; members: number; points: number }[]
+      >`
+        SELECT a."id", a."tag", a."name",
+               COUNT(p."id")::int AS members,
+               COALESCE(SUM(p."points"), 0)::int AS points
+        FROM "Alliance" a
+        LEFT JOIN "Player" p ON p."allianceId" = a."id"
+        WHERE a."worldId" = ${me.worldId}
+        GROUP BY a."id"
+        ORDER BY points DESC, a."tag" ASC
+        LIMIT 200`;
+      return reply.send({ alliances });
     } catch (err) {
       return sendError(reply, err);
     }
@@ -292,11 +291,15 @@ export function allianceRoutes(app: FastifyInstance) {
 
   // Invites addressed to me
   app.get("/invites", async (req, reply) => {
-    const invites = await prisma.allianceInvite.findMany({
-      where: { playerId: req.playerId, kind: "INVITE", expiresAt: { gt: now() } },
-      include: { alliance: { select: { id: true, tag: true, name: true } } },
-    });
-    return reply.send({ invites });
+    try {
+      const invites = await prisma.allianceInvite.findMany({
+        where: { playerId: req.playerId, kind: "INVITE", expiresAt: { gt: now() } },
+        include: { alliance: { select: { id: true, tag: true, name: true } } },
+      });
+      return reply.send({ invites });
+    } catch (err) {
+      return sendError(reply, err);
+    }
   });
 
   // Pending applications for my alliance (officers)
@@ -504,6 +507,10 @@ export function allianceRoutes(app: FastifyInstance) {
       const body = parse(allianceMessageSchema, req.body);
       if (!chatAllowed(req.playerId)) {
         return reply.code(429).send({ code: "RATE_LIMITED", message: "Slow down (5 messages / 10s)" });
+      }
+      // same profanity bar as world chat (was world-chat-only before)
+      if (!isClean(body.body)) {
+        return reply.code(400).send({ code: "PROFANITY", message: "Keep it civil" });
       }
       const { message, mentioned } = await gameTx(async (tx) => {
         const me = await loadMember(tx, req.playerId);

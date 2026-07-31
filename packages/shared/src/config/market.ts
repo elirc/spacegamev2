@@ -16,6 +16,12 @@ export const MERCHANT_SPEED_MIN_PER_TILE = 6;
  */
 export const MAX_TRADE_RATIO = 3;
 
+/**
+ * Open offers per village. Merchants are reserved by open offers (so spam has
+ * a real cost); this additionally bounds DB rows and market-listing noise.
+ */
+export const MAX_OPEN_OFFERS_PER_VILLAGE = 10;
+
 export const merchantsForLevel = (marketLevel: number) =>
   MERCHANTS_PER_LEVEL * marketLevel;
 

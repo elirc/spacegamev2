@@ -1,18 +1,28 @@
 import type { Server as HttpServer } from "node:http";
 import { Server as SocketServer } from "socket.io";
 import { env } from "./env";
+import { makeRateLimiter } from "./moderation";
 import { prisma } from "./prisma";
 import { verifyAccessToken } from "./tokens";
 
 let io: SocketServer | null = null;
 
+// Each accepted handshake costs 2 DB queries — cap churn per IP, and cap
+// concurrent sockets per player so one leaked token can't hold the server's
+// file descriptors hostage.
+const handshakeAllowed = makeRateLimiter(20, 10_000);
+const MAX_SOCKETS_PER_PLAYER = 5;
+
 export function initSocket(httpServer: HttpServer) {
   io = new SocketServer(httpServer, {
-    cors: { origin: "*" },
+    cors: { origin: env.CORS_ORIGINS ?? "*" },
   });
 
   io.use(async (socket, next) => {
     try {
+      if (!handshakeAllowed(socket.handshake.address ?? "unknown")) {
+        return next(new Error("rate limited"));
+      }
       const token =
         (socket.handshake.auth?.token as string | undefined) ??
         (socket.handshake.headers.authorization ?? "").replace(/^Bearer /, "");
@@ -23,9 +33,13 @@ export function initSocket(httpServer: HttpServer) {
         select: { lastWorldId: true, bannedAt: true },
       });
       if (!user || user.bannedAt) return next(new Error("unauthorized"));
+      // Same ordering as REST auth (plugins/auth.ts resolveActivePlayer) — an
+      // unordered fallback could put sockets in a different world's rooms than
+      // the API is serving when lastWorldId is null/stale.
       const players = await prisma.player.findMany({
         where: { userId: payload.sub },
         select: { id: true, allianceId: true, worldId: true },
+        orderBy: { protectionUntil: "desc" },
       });
       const player =
         players.find((p) => p.worldId === user.lastWorldId) ?? players[0];
@@ -40,6 +54,11 @@ export function initSocket(httpServer: HttpServer) {
   });
 
   io.on("connection", (socket) => {
+    const room = io?.sockets.adapter.rooms.get(`player:${socket.data.playerId}`);
+    if (room && room.size >= MAX_SOCKETS_PER_PLAYER) {
+      socket.disconnect(true);
+      return;
+    }
     socket.join(`player:${socket.data.playerId}`);
     if (socket.data.allianceId) socket.join(`alliance:${socket.data.allianceId}`);
     if (socket.data.worldId) socket.join(`world:${socket.data.worldId}`);
