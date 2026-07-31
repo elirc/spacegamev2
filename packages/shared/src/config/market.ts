@@ -22,6 +22,14 @@ export const MAX_TRADE_RATIO = 3;
  */
 export const MAX_OPEN_OFFERS_PER_VILLAGE = 10;
 
+/**
+ * Anti-pushing: max resources one player may DIRECT-send to another player
+ * per rolling 24h (all resource types summed, both players' villages pooled).
+ * Market offers are exempt — the 3:1 ratio already compensates them — and so
+ * are transfers between your own villages.
+ */
+export const DIRECT_SEND_DAILY_CAP = 100_000;
+
 export const merchantsForLevel = (marketLevel: number) =>
   MERCHANTS_PER_LEVEL * marketLevel;
 

@@ -15,7 +15,7 @@ import { COIN_COST, UNITS } from "@warband/shared";
 import { gameTx, prisma } from "../src/lib/prisma";
 import { redisConnection } from "../src/lib/redis";
 import { gameQueue } from "../src/lib/queues";
-import { GameError, settleResources, spendResources } from "../src/services/economy";
+import { settleResources, spendResources } from "../src/services/economy";
 import { cancelBuild, queueBuild } from "../src/services/construction";
 import { sendCommand } from "../src/services/commands";
 import { queueTrain } from "../src/services/training";

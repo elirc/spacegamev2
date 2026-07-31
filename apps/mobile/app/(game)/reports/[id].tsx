@@ -53,7 +53,8 @@ export default function ReportDetail() {
 
   useEffect(() => {
     if (report && !report.read) markRead.mutate(report.id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // deps intentionally narrowed to report id — marking read must fire once
+    // per report, not on every markRead identity change
   }, [report?.id]);
 
   if (!report) return null;

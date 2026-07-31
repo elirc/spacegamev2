@@ -1,6 +1,5 @@
 import {
   LUCK_RANGE,
-  UNITS,
   computeLoot,
   resolveBattle,
   slowestSpeed,
@@ -390,7 +389,7 @@ async function resolveArrival(commandId: string) {
       });
     }
 
-    let capturedByName: string | null = null;
+    const capturedByName = capture.captured ? (attackerPlayer?.name ?? "Unknown") : null;
     if (capture.captured && attackerPlayerId) {
       // consume one surviving noble as governor
       survivors.NOBLE = survivingNobles - 1;
@@ -409,7 +408,6 @@ async function resolveArrival(commandId: string) {
 
       await tx.village.update({ where: { id: target.id }, data: { playerId: attackerPlayerId } });
       await recomputePoints(target.id, tx);
-      capturedByName = attackerPlayer?.name ?? "Unknown";
 
       if (targetPlayer) {
         const remaining = await tx.village.count({ where: { playerId: targetPlayer.id } });

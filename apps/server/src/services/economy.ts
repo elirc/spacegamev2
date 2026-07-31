@@ -78,7 +78,7 @@ function computeSettlement(
   // regen on any village that gets read more than once an hour.
   const regenPerHour = LOYALTY_REGEN_PER_HOUR * worldSpeed;
   let loyalty = village.loyalty;
-  let loyaltyAnchor = village.loyaltyUpdatedAt;
+  let loyaltyAnchor: Date;
   if (village.loyalty >= MAX_LOYALTY || regenPerHour <= 0) {
     loyaltyAnchor = at;
   } else {

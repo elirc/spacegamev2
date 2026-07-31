@@ -88,11 +88,22 @@ export function startReconcileSweep(intervalMs = 60_000) {
   // must not overlap the next tick — overlapping sweeps double-walk the same
   // rows and race ensureUpcomingEvents' check-then-create.
   let running = false;
+  // expired refresh tokens are otherwise only cleaned opportunistically when
+  // that user refreshes — abandoned accounts would accumulate rows forever
+  let lastTokenCleanup = 0;
+  const TOKEN_CLEANUP_EVERY_MS = 60 * 60_000;
   const timer = setInterval(async () => {
     if (running) return;
     running = true;
     try {
       await resolveOverdue(10_000);
+      if (Date.now() - lastTokenCleanup >= TOKEN_CLEANUP_EVERY_MS) {
+        lastTokenCleanup = Date.now();
+        const purged = await prisma.refreshToken.deleteMany({
+          where: { expiresAt: { lt: new Date() } },
+        });
+        if (purged.count > 0) console.log(`reconcile: purged ${purged.count} expired refresh tokens`);
+      }
     } catch (err) {
       console.error("reconcile sweep failed", err);
     } finally {

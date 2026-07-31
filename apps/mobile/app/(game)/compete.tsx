@@ -3,7 +3,7 @@ import { Pressable, ScrollView, Text, View } from "react-native";
 import { EVENT_LABELS } from "@warband/shared";
 import { useEvents, useMe, useRankings } from "../../src/api/hooks";
 import { Countdown } from "../../src/components/Countdown";
-import { Button, Card, EmptyState, Heading, Row } from "../../src/components/ui";
+import { Button, Card, EmptyState, Row } from "../../src/components/ui";
 import { colors, spacing } from "../../src/theme";
 
 export default function CompeteScreen() {

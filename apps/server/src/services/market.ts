@@ -1,4 +1,5 @@
 import {
+  DIRECT_SEND_DAILY_CAP,
   MAX_OPEN_OFFERS_PER_VILLAGE,
   MERCHANT_CARRY,
   MERCHANT_SPEED_MIN_PER_TILE,
@@ -59,6 +60,8 @@ async function createShipment(
     wood: number;
     clay: number;
     iron: number;
+    /** SEND (default) counts against the anti-pushing cap; OFFER is exempt */
+    kind?: "SEND" | "OFFER";
   },
 ) {
   const travelMs = travelTimeMs(
@@ -77,6 +80,7 @@ async function createShipment(
       wood: params.wood,
       clay: params.clay,
       iron: params.iron,
+      kind: params.kind ?? "SEND",
       arrivesAt,
       jobId: "",
     },
@@ -123,6 +127,30 @@ export async function sendResources(
   }
   if (!target.playerId) throw new GameError("BAD_TARGET", "Barbarians don't accept deliveries");
 
+  // Anti-pushing (closes the anticheat doc's top HOLE): direct sends to
+  // ANOTHER player are capped per rolling 24h across both players' villages.
+  // Your own villages are exempt (internal logistics is core play) and offer
+  // legs are exempt (the 3:1 ratio already compensates those).
+  if (target.playerId !== params.playerId) {
+    const recent = await tx.tradeShipment.aggregate({
+      where: {
+        kind: "SEND",
+        fromVillage: { playerId: params.playerId },
+        toVillage: { playerId: target.playerId },
+        departedAt: { gt: new Date(Date.now() - 86_400_000) },
+      },
+      _sum: { wood: true, clay: true, iron: true },
+    });
+    const sentToday =
+      (recent._sum.wood ?? 0) + (recent._sum.clay ?? 0) + (recent._sum.iron ?? 0);
+    if (sentToday + total > DIRECT_SEND_DAILY_CAP) {
+      throw new GameError(
+        "PUSHING_CAP",
+        `Daily direct-send limit to this player is ${DIRECT_SEND_DAILY_CAP} resources (${Math.max(0, DIRECT_SEND_DAILY_CAP - sentToday)} remaining)`,
+      );
+    }
+  }
+
   const needed = merchantsNeeded(total);
   const free = await availableMerchants(origin.id, origin.buildings.MARKET, tx);
   if (needed > free) {
@@ -137,6 +165,7 @@ export async function sendResources(
     wood: params.wood,
     clay: params.clay,
     iron: params.iron,
+    kind: "SEND",
   });
 }
 
@@ -275,6 +304,7 @@ export async function acceptOffer(
     wood: offer.askWood,
     clay: offer.askClay,
     iron: offer.askIron,
+    kind: "OFFER",
   });
 
   // Offerer's escrowed goods ship out, carried by the offerer's merchants.
@@ -290,6 +320,7 @@ export async function acceptOffer(
     wood: offer.offerWood,
     clay: offer.offerClay,
     iron: offer.offerIron,
+    kind: "OFFER",
   });
 
   return { payment, goods, offer };

@@ -314,6 +314,9 @@ model TradeShipment {
   clay          Float    @default(0)
   iron          Float    @default(0)
   status        String   @default("MARCHING") // MARCHING | RETURNING | DONE
+  /// SEND = direct transfer (counts against the anti-pushing daily cap);
+  /// OFFER = leg of an accepted market offer (ratio-compensated, exempt)
+  kind          String   @default("SEND")
   departedAt    DateTime @default(now())
   arrivesAt     DateTime
   jobId         String

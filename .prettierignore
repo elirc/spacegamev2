@@ -1,0 +1,7 @@
+dist/
+node_modules/
+.expo/
+.turbo/
+coverage/
+apps/server/prisma/migrations/
+pnpm-lock.yaml

@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: warband
+          POSTGRES_PASSWORD: warband
+          POSTGRES_DB: warband
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U warband -d warband"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://warband:warband@localhost:5432/warband
+      REDIS_URL: redis://localhost:6379
+      # dev secrets are fine here: NODE_ENV=test + localhost DB passes the boot guard
+      CHECKPOINT_DISABLE: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.12.3
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        # postinstall runs prisma generate; prepare builds @warband/shared
+        run: pnpm install --frozen-lockfile
+
+      - name: Apply database migrations
+        run: pnpm --filter @warband/server db:deploy
+
+      - name: Typecheck (all packages)
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Shared tests
+        run: pnpm --filter @warband/shared test
+
+      - name: Server tests (integration, real Postgres/Redis)
+        env:
+          NODE_ENV: test
+        # The integration suites self-skip when infra is unreachable — CI must
+        # fail loudly if that ever happens instead of reporting a hollow green.
+        run: |
+          set -o pipefail
+          pnpm --filter @warband/server test 2>&1 | tee server-tests.log
+          if grep -qE "[0-9]+ skipped" server-tests.log; then
+            echo "::error::integration tests were skipped — infra wiring is broken"
+            exit 1
+          fi
+
+      - name: Mobile tests
+        run: pnpm --filter @warband/mobile test

@@ -6,7 +6,7 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
-import { MAX_OPEN_OFFERS_PER_VILLAGE } from "@warband/shared";
+import { DIRECT_SEND_DAILY_CAP, MAX_OPEN_OFFERS_PER_VILLAGE } from "@warband/shared";
 import { gameTx, prisma } from "../src/lib/prisma";
 import { redisConnection } from "../src/lib/redis";
 import { gameQueue } from "../src/lib/queues";
@@ -254,6 +254,47 @@ describe("market: merchant reservation + offer cap", () => {
       ),
     ).rejects.toMatchObject({ code: "TOO_MANY_OFFERS" });
   }, 90_000);
+});
+
+describe("market: anti-pushing direct-send cap", () => {
+  it("caps direct sends to another player per rolling 24h; own villages exempt", async () => {
+    const sender = await makePlayer();
+    const recipient = await makePlayer();
+    // 100k wood needs 100 merchants — level 60 market (DB-direct, bypasses
+    // in-game caps) gives 120 so capacity never interferes with the cap test
+    await setBuilding(sender.village.id, "MARKET", 60);
+    await setBuilding(sender.village.id, "WAREHOUSE", 30);
+    await setResources(sender.village.id, 500_000, 500_000, 500_000);
+
+    // exhaust the cap in one send
+    const full = await app.inject({
+      method: "POST",
+      url: `/villages/${sender.village.id}/market/send`,
+      headers: sender.auth,
+      payload: { targetVillageId: recipient.village.id, wood: DIRECT_SEND_DAILY_CAP, clay: 0, iron: 0 },
+    });
+    expect(full.statusCode).toBe(201);
+
+    // one more resource to the same player → blocked
+    const over = await app.inject({
+      method: "POST",
+      url: `/villages/${sender.village.id}/market/send`,
+      headers: sender.auth,
+      payload: { targetVillageId: recipient.village.id, wood: 1, clay: 0, iron: 0 },
+    });
+    expect(over.statusCode).not.toBe(201);
+    expect(over.json().code).toBe("PUSHING_CAP");
+
+    // a different recipient has a fresh bucket
+    const other = await makePlayer();
+    const fresh = await app.inject({
+      method: "POST",
+      url: `/villages/${sender.village.id}/market/send`,
+      headers: sender.auth,
+      payload: { targetVillageId: other.village.id, wood: 1000, clay: 0, iron: 0 },
+    });
+    expect(fresh.statusCode).toBe(201);
+  }, 120_000);
 });
 
 describe("events: scoping + bounded standings", () => {
