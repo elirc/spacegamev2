@@ -3,6 +3,7 @@ import type { ReportType } from "@warband/shared";
 import type { Tx } from "../lib/prisma";
 import { emitToPlayer } from "../lib/socket";
 import { pushToPlayer } from "../lib/push";
+import { now } from "../lib/time";
 
 export async function createReport(
   playerId: string,
@@ -10,7 +11,7 @@ export async function createReport(
   payload: Prisma.InputJsonValue,
   tx: Tx,
 ) {
-  const report = await tx.report.create({ data: { playerId, type, payload } });
+  const report = await tx.report.create({ data: { playerId, type, payload, createdAt: now() } });
   return report;
 }
 

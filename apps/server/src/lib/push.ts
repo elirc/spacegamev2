@@ -56,7 +56,7 @@ async function flushPushes() {
   if (batch.length === 0) return;
   try {
     const players = await prisma.player.findMany({
-      where: { id: { in: [...new Set(batch.map((p) => p.playerId))] } },
+      where: { id: { in: [...new Set(batch.map((p) => p.playerId))] }, user: { accountKind: "HUMAN" } },
       select: { id: true, user: { select: { expoPushToken: true } } },
     });
     const tokenByPlayer = new Map(players.map((p) => [p.id, p.user.expoPushToken]));

@@ -24,6 +24,14 @@ import type {
 export const useMe = () =>
   useQuery({ queryKey: ["me"], queryFn: () => api<Me>("/me"), staleTime: 30_000 });
 
+export const useBotEngagementConsent = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (optIn: boolean) => api<{ optIn: boolean }>("/me/bot-engagement", { method: "PATCH", body: { optIn } }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["me"] }),
+  });
+};
+
 export const useVillages = () =>
   useQuery({
     queryKey: ["villages"],

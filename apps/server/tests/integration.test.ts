@@ -1,6 +1,6 @@
 ﻿/**
- * Integration suite — needs Postgres + Redis (docker compose up).
- * Skips itself cleanly when infra is down so `pnpm test` stays green anywhere.
+ * Explicit isolated integration suite. `scripts/test-isolated.mjs` provisions
+ * disposable Postgres + Redis; unavailable infrastructure fails this suite.
  *
  * Covers the milestone gates:
  *  - M2: parallel-spend race cannot dupe resources; build queue lifecycle
@@ -9,7 +9,8 @@
  *  - M5: conquest edge cases that need real state (noble-as-support, capture
  *        keeps build queue / zeroes train queue, account deletion → barbarian)
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import "./support/require-integration";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { COIN_COST, UNITS } from "@warband/shared";
 import { gameTx, prisma } from "../src/lib/prisma";
@@ -26,16 +27,8 @@ import {
 } from "../src/workers/handlers";
 import { reconcile } from "../src/reconcile";
 import { buildApp } from "../src/app";
-import { ensureWorld } from "../src/services/worldgen";
-
-let infraUp = false;
 
 const suite = describe;
-
-// probe infra once; every test self-skips when Postgres/Redis are down
-beforeEach((ctx) => {
-  if (!infraUp) ctx.skip();
-});
 
 let app: FastifyInstance;
 let worldId: string;
@@ -95,23 +88,17 @@ async function forceArrive(commandId: string) {
 }
 
 beforeAll(async () => {
-  try {
-    await prisma.$queryRaw`SELECT 1`;
-    await redisConnection.ping();
-    infraUp = true;
-  } catch {
-    console.warn("⚠ integration tests skipped: Postgres/Redis not reachable");
-    return;
-  }
+  await prisma.$queryRaw`SELECT 1`;
+  await redisConnection.ping();
   app = await buildApp({ logger: false });
-  const world = await ensureWorld();
+  const world = await prisma.world.create({ data: { name: `integration-${uniq()}` } });
   worldId = world.id;
 });
 
 afterAll(async () => {
   if (app) await app.close();
   await gameQueue.close().catch(() => undefined);
-  await redisConnection.quit().catch(() => undefined);
+  redisConnection.disconnect();
   await prisma.$disconnect();
 });
 

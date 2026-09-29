@@ -1,7 +1,13 @@
 import { Queue } from "bullmq";
 import { redisConnection } from "./redis";
 
-export const GAME_QUEUE = "game";
+// Keep existing deployments on their original queue. Tests/benchmarks and
+// isolated deployments can share Redis without consuming each other's work.
+const queueNamespace = process.env.QUEUE_NAMESPACE;
+if (queueNamespace && !/^[a-zA-Z0-9_-]{1,100}$/.test(queueNamespace)) {
+  throw new Error("QUEUE_NAMESPACE must contain 1-100 letters, digits, underscores or hyphens");
+}
+export const GAME_QUEUE = queueNamespace ? `${queueNamespace}_game` : "game";
 
 export type GameJobName =
   | "build.complete"

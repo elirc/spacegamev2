@@ -10,19 +10,14 @@ import {
   worldMessageSchema,
 } from "@warband/shared";
 import { gameTx, prisma } from "../lib/prisma";
-import { scheduleGameJob } from "../lib/queues";
+import type { TradeShipment } from "@prisma/client";
 import { disconnectPlayerSockets, emitToWorld } from "../lib/socket";
 import { isClean, makeRateLimiter } from "../lib/moderation";
 import { now } from "../lib/time";
 import { authenticate } from "../plugins/auth";
 import { GameError, peekVillage } from "../services/economy";
-import {
-  acceptOffer,
-  availableMerchants,
-  cancelOffer,
-  createOffer,
-  sendResources,
-} from "../services/market";
+import { availableMerchants } from "../services/market";
+import { executePlayerAction } from "../services/actions";
 import { eventStandings } from "../services/events";
 import { spawnPlayerVillage } from "../services/worldgen";
 import { recomputePoints } from "../services/construction";
@@ -186,15 +181,8 @@ export function communityRoutes(app: FastifyInstance) {
   app.post<{ Params: { id: string } }>("/villages/:id/market/offers", async (req, reply) => {
     try {
       const body = parse(createOfferSchema, req.body);
-      const offer = await gameTx((tx) =>
-        createOffer(tx, {
-          playerId: req.playerId,
-          villageId: req.params.id,
-          offer: body.offer,
-          ask: body.ask,
-        }),
-      );
-      return reply.code(201).send({ offer });
+      const result = await executePlayerAction(req.playerId, { kind: "CREATE_OFFER", villageId: req.params.id, ...body });
+      return reply.code(201).send(result);
     } catch (err) {
       return sendError(reply, err);
     }
@@ -203,18 +191,9 @@ export function communityRoutes(app: FastifyInstance) {
   app.post<{ Params: { id: string } }>("/villages/:id/market/send", async (req, reply) => {
     try {
       const body = parse(sendResourcesSchema, req.body);
-      const result = await gameTx((tx) =>
-        sendResources(tx, {
-          playerId: req.playerId,
-          originVillageId: req.params.id,
-          targetVillageId: body.targetVillageId,
-          wood: body.wood,
-          clay: body.clay,
-          iron: body.iron,
-        }),
-      );
-      await scheduleGameJob("trade.arrive", result.shipment.id, result.delayMs);
-      return reply.code(201).send({ shipment: { id: result.shipment.id, arrivesAt: result.shipment.arrivesAt } });
+      const result = await executePlayerAction(req.playerId, { kind: "SEND_RESOURCES", originVillageId: req.params.id, ...body });
+      const shipment = result.shipment as TradeShipment;
+      return reply.code(201).send({ shipment: { id: shipment.id, arrivesAt: shipment.arrivesAt } });
     } catch (err) {
       return sendError(reply, err);
     }
@@ -256,8 +235,7 @@ export function communityRoutes(app: FastifyInstance) {
 
   app.delete<{ Params: { offerId: string } }>("/market/offers/:offerId", async (req, reply) => {
     try {
-      await gameTx((tx) => cancelOffer(tx, req.params.offerId, req.playerId));
-      return reply.send({ ok: true });
+      return reply.send(await executePlayerAction(req.playerId, { kind: "CANCEL_OFFER", offerId: req.params.offerId }));
     } catch (err) {
       return sendError(reply, err);
     }
@@ -266,15 +244,11 @@ export function communityRoutes(app: FastifyInstance) {
   app.post<{ Params: { offerId: string } }>("/market/offers/:offerId/accept", async (req, reply) => {
     try {
       const body = parse(acceptOfferSchema, req.body);
-      const result = await gameTx((tx) =>
-        acceptOffer(tx, { playerId: req.playerId, offerId: req.params.offerId, villageId: body.villageId }),
-      );
-      await scheduleGameJob("trade.arrive", result.payment.shipment.id, result.payment.delayMs);
-      await scheduleGameJob("trade.arrive", result.goods.shipment.id, result.goods.delayMs);
+      const result = await executePlayerAction(req.playerId, { kind: "ACCEPT_OFFER", offerId: req.params.offerId, villageId: body.villageId });
       return reply.send({
         ok: true,
-        goodsArriveAt: result.goods.shipment.arrivesAt,
-        paymentArrivesAt: result.payment.shipment.arrivesAt,
+        goodsArriveAt: (result.goods as TradeShipment).arrivesAt,
+        paymentArrivesAt: (result.payment as TradeShipment).arrivesAt,
       });
     } catch (err) {
       return sendError(reply, err);
@@ -307,7 +281,7 @@ export function communityRoutes(app: FastifyInstance) {
             where: { eventId_playerId: { eventId: event.id, playerId: req.playerId } },
           });
           if (own) {
-            if (event.type === "POINTS_SPRINT") {
+            if (event.type === "POINTS_SPRINT" && event.status !== "FINISHED") {
               const me = await prisma.player.findUnique({
                 where: { id: req.playerId }, select: { points: true },
               });
@@ -327,6 +301,8 @@ export function communityRoutes(app: FastifyInstance) {
 
   app.get<{ Params: { id: string } }>("/events/:id/standings", async (req, reply) => {
     try {
+      const event = await prisma.event.findUnique({ where: { id: req.params.id }, select: { worldId: true } });
+      if (!event || event.worldId !== req.worldId) throw new GameError("NOT_FOUND", "Event not found");
       const standings = await eventStandings(req.params.id, 25);
       return reply.send({ standings });
     } catch (err) {
@@ -402,6 +378,7 @@ export function communityRoutes(app: FastifyInstance) {
         where: { id: req.params.id },
         select: {
           id: true, name: true, points: true, rimmedCount: true, worldId: true,
+          user: { select: { accountKind: true } },
           alliance: { select: { id: true, tag: true, name: true } },
           _count: { select: { villages: true } },
         },
@@ -414,6 +391,7 @@ export function communityRoutes(app: FastifyInstance) {
       return reply.send({
         id: player.id,
         name: player.name,
+        isBot: player.user.accountKind === "COMPUTER",
         points: player.points,
         villages: player._count.villages,
         alliance: player.alliance,

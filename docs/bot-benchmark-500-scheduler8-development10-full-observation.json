@@ -1,0 +1,89 @@
+{
+  "measurementContext": "Overlapped the concentrated combat-wave benchmark and integration tests on the same local host, using separate disposable databases. Host resource contention was not quantified. Scheduler admission was 8/world/second with backlog limit 10 and worker concurrency 2.",
+  "scenario": "one-sweep-standard-assets",
+  "dispatch": "default-scheduler-bullmq",
+  "count": 500,
+  "worldCount": 1,
+  "villagesPerBot": 3,
+  "development": 10,
+  "concurrency": 2,
+  "seedMs": 713.2303999999999,
+  "durationMs": 70142.3682,
+  "observationCoverage": {
+    "expectedVillagesPerDecision": 3,
+    "verifiedDecisions": 500
+  },
+  "decisionsPerSecond": 7.128359261756435,
+  "decisionMs": {
+    "samples": 500,
+    "p50": 189,
+    "p95": 259,
+    "p99": 296
+  },
+  "dueLagMs": {
+    "samples": 500,
+    "p50": 32179,
+    "p95": 62447,
+    "max": 65482
+  },
+  "humanGetMeMs": {
+    "coldFirst": 39.78510000000006,
+    "warmupExcluded": 5,
+    "baselineSamples": 100,
+    "baselineP95": 22.915399999999863,
+    "concurrentP95": 27.44129999999859,
+    "samples": 1461
+  },
+  "manualClaims": {
+    "batchLimit": 32,
+    "calls": 0,
+    "totalMs": 0,
+    "p95Ms": 0
+  },
+  "eventLoopMs": {
+    "p95": 29.933567,
+    "max": 36.175871
+  },
+  "processMemory": {
+    "rss": 367673344,
+    "heapTotal": 228339712,
+    "heapUsed": 66898000,
+    "external": 5259342,
+    "arrayBuffers": 1844059
+  },
+  "processCpuMs": {
+    "user": 34765,
+    "system": 15141
+  },
+  "actions": [
+    {
+      "_count": 500,
+      "status": "SUCCEEDED"
+    }
+  ],
+  "queues": {
+    "active": 0,
+    "completed": 0,
+    "delayed": 500,
+    "failed": 0,
+    "paused": 0,
+    "prioritized": 0,
+    "waiting": 0,
+    "waiting-children": 0
+  },
+  "botQueues": {
+    "active": 0,
+    "completed": 500,
+    "delayed": 0,
+    "failed": 0,
+    "paused": 0,
+    "prioritized": 0,
+    "waiting": 0,
+    "waiting-children": 0
+  },
+  "adminWorldConfig": null,
+  "measuredAt": "2026-09-29T16:18:36.019Z",
+  "platform": "win32/x64",
+  "node": "v24.21.0",
+  "limitations": "Synthetic standard-asset multi-village fixture; single sweep in disposable local Docker; HTTP inject; real default scheduler and BullMQ decision workers; timings use durable BullMQ job timestamps (default scheduler admits 8/world/second); no game completion workers, sustained capacity, external network, DB CPU or lock-wait claim. Admin timing, when enabled, occurs after sweep. Percentiles use nearest rank; 5 warmup HTTP requests excluded."
+}

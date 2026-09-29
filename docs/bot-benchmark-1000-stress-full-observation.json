@@ -1,0 +1,88 @@
+{
+  "scenario": "one-sweep-standard-assets",
+  "dispatch": "manual-claims-direct-worker",
+  "count": 1000,
+  "worldCount": 2,
+  "villagesPerBot": 3,
+  "development": 1,
+  "concurrency": 2,
+  "seedMs": 1469.9912,
+  "durationMs": 84460.0015,
+  "observationCoverage": {
+    "expectedVillagesPerDecision": 3,
+    "verifiedDecisions": 1000
+  },
+  "decisionsPerSecond": 11.839924014209258,
+  "decisionMs": {
+    "samples": 1000,
+    "p50": 144.29629999999452,
+    "p95": 187.94530000000668,
+    "p99": 242.68449999999575
+  },
+  "dueLagMs": {
+    "samples": 1000,
+    "p50": 40367,
+    "p95": 79878,
+    "max": 84203
+  },
+  "humanGetMeMs": {
+    "coldFirst": 46.078700000000026,
+    "warmupExcluded": 5,
+    "baselineSamples": 100,
+    "baselineP95": 15.677200000000084,
+    "concurrentP95": 22.196000000000367,
+    "samples": 1921
+  },
+  "manualClaims": {
+    "batchLimit": 32,
+    "calls": 32,
+    "totalMs": 118.71059999997397,
+    "p95Ms": 7.483799999987241
+  },
+  "eventLoopMs": {
+    "p95": 30.621695,
+    "max": 36.012031
+  },
+  "processMemory": {
+    "rss": 374095872,
+    "heapTotal": 259297280,
+    "heapUsed": 160429816,
+    "external": 6302676,
+    "arrayBuffers": 2892331
+  },
+  "processCpuMs": {
+    "user": 41359,
+    "system": 27469
+  },
+  "actions": [
+    {
+      "_count": 1000,
+      "status": "SUCCEEDED"
+    }
+  ],
+  "queues": {
+    "active": 0,
+    "completed": 0,
+    "delayed": 1000,
+    "failed": 0,
+    "paused": 0,
+    "prioritized": 0,
+    "waiting": 0,
+    "waiting-children": 0
+  },
+  "botQueues": {
+    "active": 0,
+    "completed": 0,
+    "delayed": 0,
+    "failed": 0,
+    "paused": 0,
+    "prioritized": 0,
+    "waiting": 0,
+    "waiting-children": 0
+  },
+  "adminWorldConfig": null,
+  "measuredAt": "2026-09-29T16:12:53.240Z",
+  "platform": "win32/x64",
+  "node": "v24.21.0",
+  "limitations": "Synthetic standard-asset multi-village fixture; single sweep in disposable local Docker; HTTP inject; manual 32-row claims and direct worker calls bypass scheduler/decision queue (default scheduler admits 8/world/second); no game completion workers, sustained capacity, external network, DB CPU or lock-wait claim. Admin timing, when enabled, occurs after sweep. Percentiles use nearest rank; 5 warmup HTTP requests excluded."
+}

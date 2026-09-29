@@ -1,14 +1,9 @@
 import { prisma } from "./lib/prisma";
 import { scheduleGameJob } from "./lib/queues";
 import { msUntil } from "./lib/time";
-import {
-  handleBuildComplete,
-  handleCommandArrive,
-  handleCommandReturn,
-  handleTradeArrive,
-  handleTradeReturn,
-  handleTrainComplete,
-} from "./workers/handlers";
+import { resolveCommittedTimer } from "./workers/handlers";
+import { nextPendingTimer } from "./services/pending-timers";
+import { atGameTime } from "./lib/time";
 import { ensureUpcomingEvents, handleEventEnd, handleEventStart } from "./services/events";
 
 /**
@@ -20,62 +15,17 @@ import { ensureUpcomingEvents, handleEventEnd, handleEventStart } from "./servic
 export async function resolveOverdue(graceMs = 0, batch = 1000) {
   const cutoff = new Date(Date.now() - graceMs);
 
-  // `take` bounds memory after long downtime; the next sweep (or the next
-  // loop of startup reconciliation) picks up the remainder in order.
-  const overdueBuilds = await prisma.buildQueueItem.findMany({
-    where: { completesAt: { lte: cutoff } },
-    orderBy: { completesAt: "asc" },
-    take: batch,
-  });
-  for (const item of overdueBuilds) await handleBuildComplete(item.id);
-
-  const overdueTrains = await prisma.trainQueueItem.findMany({
-    where: { completesAt: { lte: cutoff } },
-    orderBy: { completesAt: "asc" },
-    take: batch,
-  });
-  for (const item of overdueTrains) await handleTrainComplete(item.id);
-
-  const overdueCommands = await prisma.command.findMany({
-    where: { status: "MARCHING", arrivesAt: { lte: cutoff } },
-    orderBy: [{ arrivesAt: "asc" }, { departedAt: "asc" }, { id: "asc" }],
-    take: batch,
-  });
-  for (const cmd of overdueCommands) {
-    if (cmd.kind === "RETURN") await handleCommandReturn(cmd.id);
-    else await handleCommandArrive(cmd.id);
+  let completed = 0;
+  while (completed < Math.max(1, batch)) {
+    const timer = await nextPendingTimer(cutoff);
+    if (!timer) break;
+    if (timer.name === "event.start") await atGameTime(timer.at, () => handleEventStart(timer.id));
+    else if (timer.name === "event.end") await atGameTime(timer.at, () => handleEventEnd(timer.id));
+    else await resolveCommittedTimer(timer);
+    completed++;
   }
-
-  const overdueShipments = await prisma.tradeShipment.findMany({
-    where: { status: { in: ["MARCHING", "RETURNING"] }, arrivesAt: { lte: cutoff } },
-    orderBy: { arrivesAt: "asc" },
-    take: batch,
-  });
-  for (const s of overdueShipments) {
-    if (s.status === "MARCHING") await handleTradeArrive(s.id);
-    else await handleTradeReturn(s.id);
-  }
-
-  const overdueEventStarts = await prisma.event.findMany({
-    where: { status: "SCHEDULED", startsAt: { lte: cutoff } },
-  });
-  for (const e of overdueEventStarts) await handleEventStart(e.id);
-  const overdueEventEnds = await prisma.event.findMany({
-    where: { status: "ACTIVE", endsAt: { lte: cutoff } },
-  });
-  for (const e of overdueEventEnds) await handleEventEnd(e.id);
-
-  // keep the public event cadence alive (idempotent)
   await ensureUpcomingEvents().catch((err) => console.error("ensure events failed", err));
-
-  return (
-    overdueBuilds.length +
-    overdueTrains.length +
-    overdueCommands.length +
-    overdueShipments.length +
-    overdueEventStarts.length +
-    overdueEventEnds.length
-  );
+  return completed;
 }
 
 /**
@@ -112,7 +62,7 @@ export async function reconcile() {
   // resolveOverdue is batched — drain fully at boot (bounded: each pass only
   // re-finds rows that are still pending, so a clean pass returns 0)
   let total = 0;
-  for (let pass = 0; pass < 20; pass++) {
+  for (;;) {
     const n = await resolveOverdue();
     total += n;
     if (n === 0) break;

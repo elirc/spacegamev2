@@ -1,0 +1,12 @@
+{
+  "scenario": "simultaneous-real-engine-attack-wave",
+  "waveSize": 1000,
+  "targets": 200,
+  "concurrency": 4,
+  "drainMs": 35112,
+  "battlesPerSecond": 28.480291638186372,
+  "measuredAt": "2026-09-29T16:18:18.422Z",
+  "platform": "win32/x64",
+  "node": "v24.21.0",
+  "limitations": "Single disposable local Docker wave using real command workers; 250 ms completion polling; no concurrent human HTTP probe or bot scheduler; no sustained capacity claim."
+}

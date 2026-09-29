@@ -33,9 +33,9 @@ export async function authenticate(req: FastifyRequest, reply: FastifyReply) {
     const payload = verifyAccessToken(token);
     const user = await prisma.user.findUnique({
       where: { id: payload.sub },
-      select: { id: true, role: true, bannedAt: true, premiumUntil: true, lastWorldId: true },
+      select: { id: true, accountKind: true, role: true, bannedAt: true, premiumUntil: true, lastWorldId: true },
     });
-    if (!user) return reply.code(401).send({ code: "UNAUTHORIZED", message: "Unknown user" });
+    if (!user || user.accountKind !== "HUMAN") return reply.code(401).send({ code: "UNAUTHORIZED", message: "Unknown user" });
     if (user.bannedAt) return reply.code(403).send({ code: "BANNED", message: "Account banned" });
     const player = await resolveActivePlayer(user.id, user.lastWorldId);
     if (!player) return reply.code(401).send({ code: "NO_PLAYER", message: "No player in this world" });

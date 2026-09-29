@@ -83,6 +83,7 @@ export default function MapScreen() {
               return (
                 <Pressable
                   key={col}
+                  accessibilityLabel={v ? `${v.name}${v.isBot ? ", computer player" : ""}` : "Empty tile"}
                   onPress={() => v && setSelected(v)}
                   style={{
                     flex: 1,
@@ -126,7 +127,7 @@ export default function MapScreen() {
               <Text style={{ color: colors.textDim, marginBottom: spacing.sm }}>
                 {selected.relation === "barbarian"
                   ? "Barbarian village"
-                  : `${selected.ownerName}${selected.allianceTag ? ` [${selected.allianceTag}]` : ""}`}
+                  : `${selected.ownerName}${selected.isBot ? " (Bot)" : ""}${selected.allianceTag ? ` [${selected.allianceTag}]` : ""}`}
                 {" · "}{selected.points} points ·{" "}
                 {distance({ x: home.x, y: home.y }, { x: selected.x, y: selected.y }).toFixed(1)} tiles away
               </Text>

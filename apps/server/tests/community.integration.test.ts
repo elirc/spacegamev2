@@ -1,9 +1,10 @@
 /**
  * Community features integration suite — trading, custom worlds, public
- * events, world chat, public profiles. Needs Postgres + Redis; self-skips
- * when infra is down (same pattern as integration.test.ts).
+ * events, world chat, public profiles. Requires explicitly isolated Postgres
+ * and Redis; infrastructure failures fail the required integration run.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import "./support/require-integration";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { MERCHANTS_PER_LEVEL } from "@warband/shared";
 import { gameTx, prisma } from "../src/lib/prisma";
@@ -14,12 +15,6 @@ import { acceptOffer, availableMerchants, createOffer } from "../src/services/ma
 import { createEvent, handleEventEnd, handleEventStart } from "../src/services/events";
 import { handleCommandArrive, handleTradeArrive, handleTradeReturn } from "../src/workers/handlers";
 import { buildApp } from "../src/app";
-import { ensureWorld } from "../src/services/worldgen";
-
-let infraUp = false;
-beforeEach((ctx) => {
-  if (!infraUp) ctx.skip();
-});
 
 let app: FastifyInstance;
 let worldId: string;
@@ -70,31 +65,28 @@ async function makeTrader() {
 }
 
 async function forceShipmentArrive(shipmentId: string) {
+  const shipment = await prisma.tradeShipment.findUniqueOrThrow({ where: { id: shipmentId } });
+  const legMs = Math.max(60_000, shipment.arrivesAt.getTime() - shipment.departedAt.getTime());
+  const arrivesAt = new Date(Date.now() - 1000);
   await prisma.tradeShipment.update({
     where: { id: shipmentId },
-    data: { arrivesAt: new Date(Date.now() - 1000) },
+    data: { arrivesAt, departedAt: new Date(arrivesAt.getTime() - legMs) },
   });
   await handleTradeArrive(shipmentId);
 }
 
 beforeAll(async () => {
-  try {
-    await prisma.$queryRaw`SELECT 1`;
-    await redisConnection.ping();
-    infraUp = true;
-  } catch {
-    console.warn("community integration tests skipped: infra not reachable");
-    return;
-  }
+  await prisma.$queryRaw`SELECT 1`;
+  await redisConnection.ping();
   app = await buildApp({ logger: false });
-  const world = await ensureWorld();
+  const world = await prisma.world.create({ data: { name: `community-integration-${uniq()}` } });
   worldId = world.id;
 });
 
 afterAll(async () => {
   if (app) await app.close();
   await gameQueue.close().catch(() => undefined);
-  await redisConnection.quit().catch(() => undefined);
+  redisConnection.disconnect();
   await prisma.$disconnect();
 });
 
@@ -179,7 +171,12 @@ describe("trading (market)", () => {
       where: { homeVillageId: seller.village.id, status: "RETURNING" },
     });
     expect(returning.length).toBeGreaterThan(0);
-    for (const s of returning) await handleTradeReturn(s.id);
+    for (const s of returning) {
+      await handleTradeReturn(s.id);
+      expect((await prisma.tradeShipment.findUniqueOrThrow({ where: { id: s.id } })).status).toBe("RETURNING");
+      await prisma.tradeShipment.update({ where: { id: s.id }, data: { arrivesAt: new Date(Date.now() - 1) } });
+      await handleTradeReturn(s.id);
+    }
     const free = await gameTx((tx) =>
       availableMerchants(seller.village.id, 3, tx),
     );
@@ -260,7 +257,7 @@ describe("public events & competitions", () => {
     );
     await prisma.command.update({
       where: { id: sent.command.id },
-      data: { arrivesAt: new Date(Date.now() - 1000) },
+      data: { arrivesAt: new Date() },
     });
     await handleCommandArrive(sent.command.id);
 
@@ -276,6 +273,7 @@ describe("public events & competitions", () => {
     expect(row.myScore).toBe(1);
 
     // finish: winner gets 50% of the pool + a permanent badge + a report
+    await prisma.event.update({ where: { id: event.id }, data: { endsAt: new Date(Date.now() - 1) } });
     await handleEventEnd(event.id);
     const badge = await prisma.playerBadge.findFirst({ where: { playerId: hunter.playerId } });
     expect(badge?.label).toContain("winner");
@@ -317,6 +315,12 @@ describe("custom worlds", () => {
     expect(me.json().world.speed).toBe(2);
     expect(me.json().villages).toHaveLength(1);
 
+    const event = await createEvent({
+      worldId: newWorldId, type: "POINTS_SPRINT", startsInMinutes: 1, durationHours: 1,
+      prizeWood: 0, prizeClay: 0, prizeIron: 0,
+    });
+    expect((await app.inject({ method: "GET", url: `/events/${event.id}/standings`, headers: p.auth })).statusCode).toBe(200);
+
     // switch back to the original world
     const back = await app.inject({
       method: "POST",
@@ -326,6 +330,8 @@ describe("custom worlds", () => {
     expect(back.statusCode).toBe(200);
     const meBack = await app.inject({ method: "GET", url: "/me", headers: p.auth });
     expect(meBack.json().world.id).toBe(worldId);
+    expect((await app.inject({ method: "GET", url: `/events/${event.id}/standings`, headers: p.auth })).statusCode).toBe(404);
+    expect((await app.inject({ method: "GET", url: "/events/missing-event/standings", headers: p.auth })).statusCode).toBe(404);
 
     // worlds list shows both memberships
     const worlds = await app.inject({ method: "GET", url: "/worlds", headers: p.auth });

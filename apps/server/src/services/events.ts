@@ -1,9 +1,21 @@
 import { EVENT_LABELS, EVENT_TYPES, type EventType } from "@warband/shared";
 import { gameTx, prisma, type Tx } from "../lib/prisma";
-import { scheduleGameJob } from "../lib/queues";
-import { addMs, msUntil, now } from "../lib/time";
+import { addMs, now } from "../lib/time";
 import { depositResources } from "./economy";
-import { createReport, notifyReport } from "./reports";
+import { createReport } from "./reports";
+import { enqueueOutbox } from "./outbox";
+import { nextPendingTimer } from "./pending-timers";
+import { resolveCommittedTimer } from "../workers/handlers";
+
+/** Custom computer entrants need explicit world and individual permission. */
+async function eligibleEventPlayers(worldId: string, tx: Tx, playerId?: string) {
+  return tx.player.findMany({ where: { worldId, ...(playerId ? { id: playerId } : {}), OR: [
+    { user: { accountKind: "HUMAN" } },
+    { user: { accountKind: "COMPUTER" },
+      botController: { effectiveConfig: { path: ["engagement", "events"], equals: true } },
+      world: { botSettings: { path: ["policy", "allowEvents"], equals: true } } },
+  ] }, select: { id: true, name: true, points: true } });
+}
 
 /** How event progress is earned, per type. */
 export type ProgressKind = "LOOT" | "BARB_WIN" ;
@@ -28,6 +40,12 @@ export async function recordEventProgress(
   tx: Tx,
 ) {
   if (amount <= 0) return;
+  const actor = await tx.player.findUnique({ where: { id: playerId },
+    select: { user: { select: { accountKind: true } } } });
+  if (actor?.user.accountKind === "COMPUTER") {
+    const eligible = await eligibleEventPlayers(worldId, tx, playerId);
+    if (!eligible.some(player => player.id === playerId)) return;
+  }
   const at = now();
   const events = await tx.event.findMany({
     where: {
@@ -55,36 +73,37 @@ export async function recordEventProgress(
 }
 
 /** event.start worker: activate + snapshot POINTS_SPRINT baselines. */
-export async function handleEventStart(eventId: string) {
-  const claimed = await prisma.event.updateMany({
-    where: { id: eventId, status: "SCHEDULED" },
+export async function completeEventStart(eventId: string) {
+  return gameTx(async tx => {
+  const claimed = await tx.event.updateMany({
+    where: { id: eventId, status: "SCHEDULED", startsAt: { lte: now() } },
     data: { status: "ACTIVE" },
   });
   if (claimed.count === 0) return null; // idempotent
-  const event = await prisma.event.findUniqueOrThrow({ where: { id: eventId } });
+  const event = await tx.event.findUniqueOrThrow({ where: { id: eventId } });
 
   if (event.type === "POINTS_SPRINT") {
-    const players = await prisma.player.findMany({
-      where: { worldId: event.worldId },
-      select: { id: true, points: true },
-    });
-    await prisma.eventScore.createMany({
+    const players = await eligibleEventPlayers(event.worldId, tx);
+    await tx.eventScore.createMany({
       data: players.map((p) => ({ eventId, playerId: p.id, baseline: p.points })),
       skipDuplicates: true,
     });
   }
   return event;
+  });
 }
 
 /** Live standings (top N + the asking player's own row). */
-export async function eventStandings(eventId: string, limit = 10) {
-  const event = await prisma.event.findUniqueOrThrow({ where: { id: eventId } });
-  if (event.type === "POINTS_SPRINT") {
-    const scores = await prisma.eventScore.findMany({
-      where: { eventId },
+export async function eventStandings(eventId: string, limit = 10, db: Tx = prisma) {
+  const event = await db.event.findUniqueOrThrow({ where: { id: eventId } });
+  const eligible = await eligibleEventPlayers(event.worldId, db);
+  const eligibleIds = eligible.map(player => player.id);
+  if (event.type === "POINTS_SPRINT" && event.status !== "FINISHED") {
+    const scores = await db.eventScore.findMany({
+      where: { eventId, playerId: { in: eligibleIds } },
       select: { playerId: true, baseline: true },
     });
-    const players = await prisma.player.findMany({
+    const players = await db.player.findMany({
       where: { id: { in: scores.map((s) => s.playerId) } },
       select: { id: true, name: true, points: true },
     });
@@ -98,12 +117,12 @@ export async function eventStandings(eventId: string, limit = 10) {
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
   }
-  const scores = await prisma.eventScore.findMany({
-    where: { eventId, score: { gt: 0 } },
+  const scores = await db.eventScore.findMany({
+    where: { eventId, score: { gt: 0 }, playerId: { in: eligibleIds } },
     orderBy: { score: "desc" },
     take: limit,
   });
-  const players = await prisma.player.findMany({
+  const players = await db.player.findMany({
     where: { id: { in: scores.map((s) => s.playerId) } },
     select: { id: true, name: true },
   });
@@ -120,14 +139,19 @@ export async function eventStandings(eventId: string, limit = 10) {
  * the winner's first village), grant a permanent badge to the winner, report
  * to every ranked participant.
  */
-export async function handleEventEnd(eventId: string) {
-  const claimed = await prisma.event.updateMany({
-    where: { id: eventId, status: "ACTIVE" },
+export async function completeEventEnd(eventId: string) {
+  const result = await gameTx(async tx => {
+  const claimed = await tx.event.updateMany({
+    where: { id: eventId, status: "ACTIVE", endsAt: { lte: now() } },
     data: { status: "FINISHED" },
   });
   if (claimed.count === 0) return null;
-  const event = await prisma.event.findUniqueOrThrow({ where: { id: eventId } });
-  const standings = await eventStandings(eventId, 3);
+  const event = await tx.event.findUniqueOrThrow({ where: { id: eventId } });
+  if (event.type === "POINTS_SPRINT") {
+    await tx.$executeRaw`UPDATE "EventScore" AS s SET "score" = GREATEST(0, p."points" - s."baseline")
+      FROM "Player" AS p WHERE s."eventId" = ${eventId} AND s."playerId" = p.id`;
+  }
+  const standings = await eventStandings(eventId, 3, tx);
 
   const shares = [0.5, 0.3, 0.2];
   for (let i = 0; i < standings.length; i++) {
@@ -139,7 +163,7 @@ export async function handleEventEnd(eventId: string) {
       clay: Math.floor(event.prizeClay * share),
       iron: Math.floor(event.prizeIron * share),
     };
-    const report = await gameTx(async (tx) => {
+    const report = await (async () => {
       const village = await tx.village.findFirst({
         where: { playerId: row.playerId },
         select: { id: true },
@@ -163,44 +187,55 @@ export async function handleEventEnd(eventId: string) {
         eventId,
         place: i + 1,
       }, tx);
-    });
-    notifyReport(row.playerId, report, {
+    })();
+    await enqueueOutbox(tx, "REPORT_NOTIFICATION", { playerId: row.playerId, report, notification: {
       title: "Event finished!",
       body: `${event.title}: you placed #${i + 1}`,
-    });
+    } });
   }
   return event;
+  });
+  return result;
 }
+
+/** Queue delivery can be early, duplicated, or out of order. Replay the world's
+ * committed timers through the event boundary before snapshotting or paying. */
+async function resolveEventBoundary(eventId: string, boundary: "start" | "end") {
+  const event = await prisma.event.findUnique({ where: { id: eventId } });
+  if (!event || event.status === "FINISHED" || (boundary === "start" && event.status !== "SCHEDULED")) return null;
+  const at = boundary === "start" ? event.startsAt : event.endsAt;
+  if (at.getTime() > Date.now()) return null;
+  let result = null;
+  for (;;) {
+    const timer = await nextPendingTimer(at, undefined, event.worldId);
+    if (!timer) return result;
+    const completed = await resolveCommittedTimer(timer);
+    if (timer.id === eventId && timer.name === `event.${boundary}`) result = completed ?? null;
+  }
+}
+
+export const handleEventStart = (eventId: string) => resolveEventBoundary(eventId, "start");
+export const handleEventEnd = (eventId: string) => resolveEventBoundary(eventId, "end");
 
 /**
  * Public events cadence: keep one event scheduled or active per open world at
  * all times, rotating through the event types. Runs at boot and from the
- * periodic sweep — idempotent. The in-flight flag stops an overdue-backlog
- * sweep from overlapping the boot call and double-creating events (this is
- * per-process; the check-then-create below still assumes a single scheduler
- * process).
+ * periodic sweep. A world row lock serializes cadence creation across nodes;
+ * event and schedule outbox records commit together.
  */
-let ensuringEvents = false;
 export async function ensureUpcomingEvents() {
-  if (ensuringEvents) return;
-  ensuringEvents = true;
-  try {
-    await ensureUpcomingEventsInner();
-  } finally {
-    ensuringEvents = false;
-  }
-}
-
-async function ensureUpcomingEventsInner() {
   const worlds = await prisma.world.findMany({ where: { status: "OPEN" }, select: { id: true } });
   for (const world of worlds) {
-    const existing = await prisma.event.findFirst({
+    await gameTx(async tx => {
+    await tx.$queryRaw`SELECT id FROM "World" WHERE id = ${world.id} FOR UPDATE`;
+    if ((await tx.world.findUnique({ where: { id: world.id } }))?.status !== "OPEN") return;
+    const existing = await tx.event.findFirst({
       where: { worldId: world.id, status: { in: ["SCHEDULED", "ACTIVE"] } },
     });
-    if (existing) continue;
-    const count = await prisma.event.count({ where: { worldId: world.id } });
+    if (existing) return;
+    const count = await tx.event.count({ where: { worldId: world.id } });
     const type = EVENT_TYPES[count % EVENT_TYPES.length];
-    await createEvent({
+    await createEventInTx(tx, {
       worldId: world.id,
       type,
       startsInMinutes: 60,
@@ -209,10 +244,11 @@ async function ensureUpcomingEventsInner() {
       prizeClay: 20000,
       prizeIron: 20000,
     });
+    });
   }
 }
 
-export async function createEvent(params: {
+type CreateEventParams = {
   worldId: string;
   type: EventType;
   startsInMinutes: number;
@@ -220,10 +256,16 @@ export async function createEvent(params: {
   prizeWood: number;
   prizeClay: number;
   prizeIron: number;
-}) {
+};
+
+export async function createEvent(params: CreateEventParams) {
+  return gameTx(tx => createEventInTx(tx, params));
+}
+
+async function createEventInTx(tx: Tx, params: CreateEventParams) {
   const startsAt = addMs(now(), params.startsInMinutes * 60_000);
   const endsAt = addMs(startsAt, params.durationHours * 3_600_000);
-  const event = await prisma.event.create({
+  const event = await tx.event.create({
     data: {
       worldId: params.worldId,
       type: params.type,
@@ -235,7 +277,7 @@ export async function createEvent(params: {
       prizeIron: params.prizeIron,
     },
   });
-  await scheduleGameJob("event.start", event.id, msUntil(startsAt));
-  await scheduleGameJob("event.end", event.id, msUntil(endsAt));
+  await enqueueOutbox(tx, "SCHEDULE_JOB", { name: "event.start", entityId: event.id, dueAt: startsAt.toISOString() });
+  await enqueueOutbox(tx, "SCHEDULE_JOB", { name: "event.end", entityId: event.id, dueAt: endsAt.toISOString() });
   return event;
 }

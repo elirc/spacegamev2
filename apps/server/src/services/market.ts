@@ -46,7 +46,7 @@ async function createShipment(
     { x: params.from.x, y: params.from.y },
     { x: params.to.x, y: params.to.y },
     MERCHANT_SPEED_MIN_PER_TILE,
-    params.from.worldSpeed,
+    params.from.worldSpeed * params.from.rules.merchantMovement,
   );
   const arrivesAt = addMs(now(), travelMs);
   const shipment = await tx.tradeShipment.create({
@@ -58,8 +58,10 @@ async function createShipment(
       wood: params.wood,
       clay: params.clay,
       iron: params.iron,
+      departedAt: now(),
       arrivesAt,
       jobId: "",
+      ruleSnapshot: { ...params.from.rules },
     },
   });
   const jobId = jobIdFor("trade.arrive", shipment.id);
@@ -86,6 +88,9 @@ export async function sendResources(
   },
 ) {
   const total = params.wood + params.clay + params.iron;
+  if ([params.wood, params.clay, params.iron].some((v) => !Number.isSafeInteger(v) || v < 0 || v > 1_000_000)) {
+    throw new GameError("BAD_AMOUNT", "Resource amounts must be nonnegative integers up to 1000000");
+  }
   if (total <= 0) throw new GameError("BAD_AMOUNT", "Nothing to send");
   if (params.originVillageId === params.targetVillageId) {
     throw new GameError("BAD_TARGET", "Cannot send resources to the same village");
@@ -131,6 +136,8 @@ export async function createOffer(
     ask: { wood: number; clay: number; iron: number };
   },
 ) {
+  if ([...Object.values(params.offer), ...Object.values(params.ask)].some(value => !Number.isSafeInteger(value) || value < 0 || value > 1_000_000))
+    throw new GameError("BAD_AMOUNT", "Offer amounts must be nonnegative integers up to 1000000");
   const offerTotal = params.offer.wood + params.offer.clay + params.offer.iron;
   const askTotal = params.ask.wood + params.ask.clay + params.ask.iron;
   if (!tradeRatioOk(offerTotal, askTotal)) {
@@ -160,6 +167,7 @@ export async function createOffer(
       askWood: params.ask.wood,
       askClay: params.ask.clay,
       askIron: params.ask.iron,
+      createdAt: now(),
     },
   });
 }
@@ -177,6 +185,8 @@ export async function cancelOffer(tx: Tx, offerId: string, playerId: string) {
     data: { status: "CANCELLED" },
   });
   if (claimed.count === 0) throw new GameError("ALREADY_RESOLVED", "Offer is no longer open");
+  const village = await settleResources(offer.villageId, tx);
+  if (village.playerId !== playerId) throw new GameError("FORBIDDEN", "Not your offer");
   await depositResources(
     offer.villageId,
     { wood: offer.offerWood, clay: offer.offerClay, iron: offer.offerIron },

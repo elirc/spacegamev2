@@ -25,12 +25,14 @@ export async function createVillage(
     x: number;
     y: number;
     barbarian?: boolean;
+    random?: () => number;
   },
 ) {
   // Fresh villages start with the standard level-1 set (= 26 points).
   // SPEC-GAP: barbarian composition unspecified — modest random mines (1–6),
   // small random spear garrison so early raids aren't always free.
-  const rand = (n: number) => Math.floor(Math.random() * n);
+  const random = params.random ?? Math.random;
+  const rand = (n: number) => Math.floor(random() * n);
   const levels = STARTING_BUILDINGS.map((type) => ({
     type,
     level:
@@ -52,7 +54,7 @@ export async function createVillage(
   await tx.building.createMany({
     data: levels.map(({ type, level }) => ({ villageId: village.id, type, level })),
   });
-  if (params.barbarian && Math.random() < 0.5) {
+  if (params.barbarian && random() < 0.5) {
     await tx.villageUnit.create({
       data: { villageId: village.id, unitType: "SPEAR", count: 5 + rand(20), supportFromVillageId: null },
     });
@@ -64,12 +66,12 @@ const isFree = async (tx: Tx, worldId: string, x: number, y: number) =>
   (await tx.village.findFirst({ where: { worldId, x, y }, select: { id: true } })) === null;
 
 /** Spiral out from a candidate tile until a free one is found. */
-async function findFreeTileNear(tx: Tx, worldId: string, size: number, cx: number, cy: number) {
+async function findFreeTileNear(tx: Tx, worldId: string, size: number, cx: number, cy: number, random = Math.random) {
   const clamp = (v: number) => Math.max(0, Math.min(size - 1, v));
   for (let radius = 0; radius < 30; radius++) {
     for (let attempt = 0; attempt < Math.max(1, radius * 8); attempt++) {
-      const x = clamp(cx + Math.floor(Math.random() * (radius * 2 + 1)) - radius);
-      const y = clamp(cy + Math.floor(Math.random() * (radius * 2 + 1)) - radius);
+      const x = clamp(cx + Math.floor(random() * (radius * 2 + 1)) - radius);
+      const y = clamp(cy + Math.floor(random() * (radius * 2 + 1)) - radius);
       if (await isFree(tx, worldId, x, y)) return { x, y };
     }
   }
@@ -80,19 +82,19 @@ async function findFreeTileNear(tx: Tx, worldId: string, size: number, cx: numbe
  * Ring spawning (Doc 01 §2.6): players spawn in expanding rings from center.
  * SPEC-GAP: ring growth rate chosen — radius 12 + 3 per 12 players.
  */
-export async function pickSpawnPoint(tx: Tx, worldId: string, size: number, atEdge = false) {
+export async function pickSpawnPoint(tx: Tx, worldId: string, size: number, atEdge = false, random = Math.random) {
   const center = Math.floor(size / 2);
   let radius: number;
   if (atEdge) {
-    radius = Math.floor(size / 2) - 15 - Math.floor(Math.random() * 10);
+    radius = Math.floor(size / 2) - 15 - Math.floor(random() * 10);
   } else {
     const playerCount = await tx.player.count({ where: { worldId } });
-    radius = 12 + Math.floor(playerCount / 12) * 3 + Math.floor(Math.random() * 3);
+    radius = 12 + Math.floor(playerCount / 12) * 3 + Math.floor(random() * 3);
   }
-  const angle = Math.random() * Math.PI * 2;
+  const angle = random() * Math.PI * 2;
   const cx = center + Math.round(Math.cos(angle) * radius);
   const cy = center + Math.round(Math.sin(angle) * radius);
-  return findFreeTileNear(tx, worldId, size, cx, cy);
+  return findFreeTileNear(tx, worldId, size, cx, cy, random);
 }
 
 /**
@@ -107,6 +109,7 @@ export async function seedBarbariansAround(
   x: number,
   y: number,
   radius = 4,
+  random = Math.random,
 ) {
   const clamp = (v: number) => Math.max(0, Math.min(size - 1, v));
   const x0 = clamp(x - radius);
@@ -121,8 +124,8 @@ export async function seedBarbariansAround(
   let toCreate = Math.max(0, target - occupied);
   let guard = 200;
   while (toCreate > 0 && guard-- > 0) {
-    const bx = x0 + Math.floor(Math.random() * (x1 - x0 + 1));
-    const by = y0 + Math.floor(Math.random() * (y1 - y0 + 1));
+    const bx = x0 + Math.floor(random() * (x1 - x0 + 1));
+    const by = y0 + Math.floor(random() * (y1 - y0 + 1));
     if (!(await isFree(tx, worldId, bx, by))) continue;
     await createVillage(tx, {
       worldId,
@@ -131,6 +134,7 @@ export async function seedBarbariansAround(
       x: bx,
       y: by,
       barbarian: true,
+      random,
     });
     toCreate--;
   }
@@ -139,10 +143,10 @@ export async function seedBarbariansAround(
 /** Spawn a player's first (or respawn) village with beginner protection. */
 export async function spawnPlayerVillage(
   tx: Tx,
-  params: { worldId: string; playerId: string; playerName: string; atEdge?: boolean },
+  params: { worldId: string; playerId: string; playerName: string; atEdge?: boolean; random?: () => number },
 ) {
   const world = await tx.world.findUniqueOrThrow({ where: { id: params.worldId } });
-  const spot = await pickSpawnPoint(tx, world.id, world.size, params.atEdge ?? false);
+  const spot = await pickSpawnPoint(tx, world.id, world.size, params.atEdge ?? false, params.random);
   const village = await createVillage(tx, {
     worldId: world.id,
     playerId: params.playerId,
@@ -150,7 +154,7 @@ export async function spawnPlayerVillage(
     x: spot.x,
     y: spot.y,
   });
-  await seedBarbariansAround(tx, world.id, world.size, spot.x, spot.y);
+  await seedBarbariansAround(tx, world.id, world.size, spot.x, spot.y, 4, params.random);
   await tx.player.update({
     where: { id: params.playerId },
     data: { protectionUntil: addMs(now(), PROTECTION_HOURS * 3_600_000) },
@@ -160,4 +164,4 @@ export async function spawnPlayerVillage(
 
 /** Beginner protection: 72h or until 500 points, whichever comes first. */
 export const isProtected = (player: { protectionUntil: Date; points: number }) =>
-  player.protectionUntil.getTime() > Date.now() && player.points < PROTECTION_POINTS;
+  player.protectionUntil.getTime() > now().getTime() && player.points < PROTECTION_POINTS;

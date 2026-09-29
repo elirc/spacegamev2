@@ -1,0 +1,85 @@
+{
+  "measurementStatus": "SUPERSEDED for decision load: fixture owned three villages but an observer paging bug exposed only one per first decision. Do not cite as three-village decision capacity. Only the separate successful admin measurement in bot-benchmark-1000-stress.json independently enumerated all owned villages; failed preliminary admin probes do not measure apply.",
+  "scenario": "one-sweep-standard-assets",
+  "dispatch": "default-scheduler-bullmq",
+  "count": 500,
+  "worldCount": 1,
+  "villagesPerBot": 3,
+  "development": 1,
+  "concurrency": 2,
+  "seedMs": 709.1692,
+  "durationMs": 65743.1903,
+  "decisionsPerSecond": 7.605350420604702,
+  "decisionMs": {
+    "samples": 500,
+    "p50": 110,
+    "p95": 167,
+    "p99": 188
+  },
+  "dueLagMs": {
+    "samples": 500,
+    "p50": 31164,
+    "p95": 59408,
+    "max": 62416
+  },
+  "humanGetMeMs": {
+    "coldFirst": 44.000299999999925,
+    "warmupExcluded": 5,
+    "baselineSamples": 100,
+    "baselineP95": 16.216899999999896,
+    "concurrentP95": 23.455199999996694,
+    "samples": 1448
+  },
+  "manualClaims": {
+    "batchLimit": 32,
+    "calls": 0,
+    "totalMs": 0,
+    "p95Ms": 0
+  },
+  "eventLoopMs": {
+    "p95": 27.820031,
+    "max": 36.175871
+  },
+  "processMemory": {
+    "rss": 282001408,
+    "heapTotal": 209489920,
+    "heapUsed": 100798904,
+    "external": 6676943,
+    "arrayBuffers": 3267147
+  },
+  "processCpuMs": {
+    "user": 21297,
+    "system": 13688
+  },
+  "actions": [
+    {
+      "_count": 500,
+      "status": "SUCCEEDED"
+    }
+  ],
+  "queues": {
+    "active": 0,
+    "completed": 0,
+    "delayed": 500,
+    "failed": 0,
+    "paused": 0,
+    "prioritized": 0,
+    "waiting": 0,
+    "waiting-children": 0
+  },
+  "botQueues": {
+    "active": 0,
+    "completed": 500,
+    "delayed": 0,
+    "failed": 0,
+    "paused": 0,
+    "prioritized": 0,
+    "waiting": 0,
+    "waiting-children": 0
+  },
+  "adminWorldConfig": null,
+  "measuredAt": "2026-09-29T16:05:28.096Z",
+  "platform": "win32/x64",
+  "node": "v24.21.0",
+  "limitations": "Synthetic standard-asset multi-village fixture; single sweep in disposable local Docker; HTTP inject; real default scheduler and BullMQ decision workers; timings use durable BullMQ job timestamps (default scheduler admits 8/world/second); no game completion workers, sustained capacity, external network, DB CPU or lock-wait claim. Admin timing, when enabled, occurs after sweep. Percentiles use nearest rank; 5 warmup HTTP requests excluded."
+}

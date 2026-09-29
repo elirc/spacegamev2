@@ -20,9 +20,9 @@ export function initSocket(httpServer: HttpServer) {
       const payload = verifyAccessToken(token);
       const user = await prisma.user.findUnique({
         where: { id: payload.sub },
-        select: { lastWorldId: true, bannedAt: true },
+        select: { lastWorldId: true, bannedAt: true, accountKind: true },
       });
-      if (!user || user.bannedAt) return next(new Error("unauthorized"));
+      if (!user || user.accountKind !== "HUMAN" || user.bannedAt) return next(new Error("unauthorized"));
       const players = await prisma.player.findMany({
         where: { userId: payload.sub },
         select: { id: true, allianceId: true, worldId: true },

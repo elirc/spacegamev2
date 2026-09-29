@@ -145,6 +145,7 @@ function RankingsTab() {
               {r.rank}. {type === "alliances" ? `[${r.tag}] ` : ""}
               {r.name}
               {r.allianceTag ? ` [${r.allianceTag}]` : ""}
+              {r.isBot ? " (Bot)" : ""}
             </Text>
             <Text style={{ color: colors.textDim, fontVariant: ["tabular-nums"] }}>{r.points}</Text>
           </Row>

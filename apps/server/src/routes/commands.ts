@@ -1,12 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { recallSupportSchema, sendCommandSchema } from "@warband/shared";
-import { gameTx, prisma } from "../lib/prisma";
-import { removeGameJob, scheduleGameJob } from "../lib/queues";
-import { emitToAlliance, emitToPlayer } from "../lib/socket";
-import { pushToPlayer } from "../lib/push";
 import { authenticate } from "../plugins/auth";
-import { cancelCommand, recallSupport, sendCommand } from "../services/commands";
-import { onTutorialEvent } from "../services/tutorial";
+import { executePlayerAction } from "../services/actions";
 import { parse, sendError } from "./helpers";
 
 // Anti-bot rate limit (Doc 05 §4): sustained command spam gets soft-blocked.
@@ -39,68 +34,11 @@ export function commandRoutes(app: FastifyInstance) {
           .send({ code: "RATE_LIMITED", message: "Too many commands — slow down" });
       }
       const body = parse(sendCommandSchema, req.body);
-      const { result, defender } = await gameTx(async (tx) => {
-        const result = await sendCommand(tx, {
-          playerId: req.playerId,
-          originVillageId: body.originVillageId,
-          targetVillageId: body.targetVillageId,
-          kind: body.kind,
-          units: body.units,
-        });
-        const target = await tx.village.findUniqueOrThrow({
-          where: { id: body.targetVillageId },
-          select: {
-            playerId: true, name: true, id: true,
-            player: { select: { id: true, name: true, allianceId: true, shareIncomingAttacks: true } },
-          },
-        });
-        await onTutorialEvent(req.playerId, body.originVillageId, {
-          kind: "command",
-          commandKind: body.kind,
-          targetIsBarbarian: target.playerId === null,
-        }, tx);
-        return { result, defender: target.player };
-      });
-
-      await scheduleGameJob(
-        result.jobName as "command.arrive" | "command.return",
-        result.command.id,
-        result.delayMs,
-      );
-
-      // Defender experience (Doc 01 §6.4): incoming attacks are always visible;
-      // arrival time is shown, composition never is.
-      if (body.kind === "ATTACK" && defender) {
-        const attacker = await prisma.player.findUnique({
-          where: { id: req.playerId },
-          select: { name: true },
-        });
-        const payload = {
-          commandId: result.command.id,
-          targetVillageId: body.targetVillageId,
-          arrivesAt: result.command.arrivesAt.toISOString(),
-          originPlayerName: attacker?.name ?? "Unknown",
-        };
-        emitToPlayer(defender.id, "command:incoming", payload);
-        void pushToPlayer(
-          defender.id,
-          "⚔️ Incoming attack!",
-          `An attack arrives at ${new Date(result.command.arrivesAt).toUTCString()}`,
-          { screen: "village", villageId: body.targetVillageId },
-        );
-        // Doc 02 §6 — shared incoming-attack visibility (war room fan-out)
-        if (defender.shareIncomingAttacks && defender.allianceId) {
-          emitToAlliance(defender.allianceId, "alliance:incoming-attack", payload);
-        }
-      }
-
-      return reply.code(201).send({
-        command: {
-          id: result.command.id,
-          kind: result.command.kind,
-          arrivesAt: result.command.arrivesAt,
-        },
-      });
+      const result = await executePlayerAction(req.playerId, {
+        kind: "COMMAND", originVillageId: body.originVillageId, targetVillageId: body.targetVillageId,
+        commandKind: body.kind, units: body.units,
+      }, req.premiumUntil);
+      return reply.code(201).send(result);
     } catch (err) {
       return sendError(reply, err);
     }
@@ -108,12 +46,7 @@ export function commandRoutes(app: FastifyInstance) {
 
   app.delete<{ Params: { id: string } }>("/commands/:id", async (req, reply) => {
     try {
-      const { cancelledJobId, ret } = await gameTx((tx) =>
-        cancelCommand(req.params.id, req.playerId, tx),
-      );
-      await removeGameJob(cancelledJobId);
-      await scheduleGameJob("command.return", ret.command.id, ret.delayMs);
-      return reply.send({ ok: true, returnsAt: ret.command.arrivesAt });
+      return reply.send(await executePlayerAction(req.playerId, { kind: "CANCEL_COMMAND", commandId: req.params.id }));
     } catch (err) {
       return sendError(reply, err);
     }
@@ -123,16 +56,10 @@ export function commandRoutes(app: FastifyInstance) {
   app.post("/commands/recall-support", async (req, reply) => {
     try {
       const body = parse(recallSupportSchema, req.body);
-      const ret = await gameTx((tx) =>
-        recallSupport(tx, {
-          playerId: req.playerId,
-          hostVillageId: body.villageId,
-          originVillageId: body.originVillageId,
-          units: body.units,
-        }),
-      );
-      await scheduleGameJob("command.return", ret.command.id, ret.delayMs);
-      return reply.send({ ok: true, returnsAt: ret.command.arrivesAt });
+      return reply.send(await executePlayerAction(req.playerId, {
+        kind: "RECALL_SUPPORT", hostVillageId: body.villageId, originVillageId: body.originVillageId,
+        ...(body.units ? { units: body.units } : {}),
+      }));
     } catch (err) {
       return sendError(reply, err);
     }

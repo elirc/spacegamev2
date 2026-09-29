@@ -13,6 +13,7 @@ import {
 } from "@warband/shared";
 import type { Tx } from "../lib/prisma";
 import { hoursBetween, now } from "../lib/time";
+import { rulesForPlayer, type MechanicalRules } from "./rules";
 
 export class GameError extends Error {
   constructor(
@@ -36,8 +37,10 @@ export interface SettledVillage {
   clay: number;
   iron: number;
   resourcesUpdatedAt: Date;
+  resourceCapacity?: number;
   worldSpeed: number;
   buildings: Record<BuildingType, number>;
+  rules: MechanicalRules;
 }
 
 const buildingLevels = (
@@ -63,15 +66,36 @@ function computeSettlement(
   village: VillageRow,
   worldSpeed: number,
   levels: Record<BuildingType, number>,
+  rules: MechanicalRules,
+  pendingBuilds: Array<{ buildingType: string; targetLevel: number; completesAt: Date }> = [],
 ) {
-  const at = now();
-  const hours = hoursBetween(village.resourcesUpdatedAt, at);
-  const cap = warehouseCapacity(levels.WAREHOUSE);
-  const wood = settleResourceValue(village.wood, productionPerHour(levels.TIMBER, worldSpeed), hours, cap);
-  const clay = settleResourceValue(village.clay, productionPerHour(levels.CLAY, worldSpeed), hours, cap);
-  const iron = settleResourceValue(village.iron, productionPerHour(levels.IRON, worldSpeed), hours, cap);
+  // Late jobs and clock corrections must never rewind a stored resource anchor.
+  const eventAt = now();
+  const at = new Date(Math.max(eventAt.getTime(), village.resourcesUpdatedAt.getTime()));
+  // A read/spend can run before the queue worker. Integrate committed upgrades
+  // virtually, leaving buildings/notifications to their ordered timer handlers.
+  const effectiveLevels = { ...levels };
+  let wood = village.wood, clay = village.clay, iron = village.iron;
+  let anchor = village.resourcesUpdatedAt;
+  let capacity = 0;
+  const settleSegment = (until: Date) => {
+    const hours = hoursBetween(anchor, until);
+    capacity = Math.floor(warehouseCapacity(effectiveLevels.WAREHOUSE) * rules.warehouseCapacity);
+    wood = settleResourceValue(wood, productionPerHour(effectiveLevels.TIMBER, worldSpeed) * rules.production, hours, capacity);
+    clay = settleResourceValue(clay, productionPerHour(effectiveLevels.CLAY, worldSpeed) * rules.production, hours, capacity);
+    iron = settleResourceValue(iron, productionPerHour(effectiveLevels.IRON, worldSpeed) * rules.production, hours, capacity);
+    anchor = until;
+  };
+  for (const build of pendingBuilds) {
+    if (build.completesAt > at) break;
+    if (build.completesAt > anchor) settleSegment(build.completesAt);
+    const type = build.buildingType as BuildingType;
+    effectiveLevels[type] = Math.max(effectiveLevels[type] ?? 0, build.targetLevel);
+  }
+  settleSegment(at);
 
-  const loyaltyHours = hoursBetween(village.loyaltyUpdatedAt, at);
+  const loyaltyAt = new Date(Math.max(eventAt.getTime(), village.loyaltyUpdatedAt.getTime()));
+  const loyaltyHours = hoursBetween(village.loyaltyUpdatedAt, loyaltyAt);
   // Loyalty is an Int (0–100) but regenerates fractionally (+1/hr × speed).
   // Only advance the anchor by the whole points actually credited — resetting
   // it to `now` on every settle would discard sub-hour progress and freeze
@@ -80,16 +104,16 @@ function computeSettlement(
   let loyalty = village.loyalty;
   let loyaltyAnchor = village.loyaltyUpdatedAt;
   if (village.loyalty >= MAX_LOYALTY || regenPerHour <= 0) {
-    loyaltyAnchor = at;
+    loyaltyAnchor = loyaltyAt;
   } else {
     loyalty = Math.floor(settleLoyaltyValue(village.loyalty, loyaltyHours, worldSpeed));
     const gained = loyalty - village.loyalty;
     loyaltyAnchor =
       loyalty >= MAX_LOYALTY
-        ? at
+        ? loyaltyAt
         : new Date(village.loyaltyUpdatedAt.getTime() + (gained / regenPerHour) * 3_600_000);
   }
-  return { at, wood, clay, iron, loyalty, loyaltyAnchor };
+  return { at, wood, clay, iron, loyalty, loyaltyAnchor, capacity };
 }
 
 /**
@@ -112,12 +136,14 @@ export async function settleResources(villageId: string, tx: Tx): Promise<Settle
   const village = locked[0];
   if (!village) throw new GameError("VILLAGE_NOT_FOUND", "Village not found");
 
-  const [world, buildings] = await Promise.all([
+  const [world, buildings, rules, pendingBuilds] = await Promise.all([
     tx.world.findUniqueOrThrow({ where: { id: village.worldId }, select: { speed: true } }),
     tx.building.findMany({ where: { villageId }, select: { type: true, level: true } }),
+    rulesForPlayer(village.playerId, tx),
+    tx.buildQueueItem.findMany({ where: { villageId, completesAt: { lte: new Date(Math.max(now().getTime(), village.resourcesUpdatedAt.getTime())) } }, orderBy: [{ completesAt: "asc" }, { startsAt: "asc" }, { id: "asc" }] }),
   ]);
   const levels = buildingLevels(buildings);
-  const s = computeSettlement(village, world.speed, levels);
+  const s = computeSettlement(village, world.speed, levels, rules, pendingBuilds);
 
   await tx.village.update({
     where: { id: villageId },
@@ -140,8 +166,10 @@ export async function settleResources(villageId: string, tx: Tx): Promise<Settle
     clay: s.clay,
     iron: s.iron,
     resourcesUpdatedAt: s.at,
+    resourceCapacity: s.capacity,
     worldSpeed: world.speed,
     buildings: levels,
+    rules,
   };
 }
 
@@ -163,12 +191,14 @@ export async function peekVillage(villageId: string, db: Tx): Promise<SettledVil
     },
   });
   if (!village) throw new GameError("VILLAGE_NOT_FOUND", "Village not found");
-  const [world, buildings] = await Promise.all([
+  const [world, buildings, rules, pendingBuilds] = await Promise.all([
     db.world.findUniqueOrThrow({ where: { id: village.worldId }, select: { speed: true } }),
     db.building.findMany({ where: { villageId }, select: { type: true, level: true } }),
+    rulesForPlayer(village.playerId, db),
+    db.buildQueueItem.findMany({ where: { villageId, completesAt: { lte: new Date(Math.max(now().getTime(), village.resourcesUpdatedAt.getTime())) } }, orderBy: [{ completesAt: "asc" }, { startsAt: "asc" }, { id: "asc" }] }),
   ]);
   const levels = buildingLevels(buildings);
-  const s = computeSettlement(village, world.speed, levels);
+  const s = computeSettlement(village, world.speed, levels, rules, pendingBuilds);
   return {
     id: village.id,
     worldId: village.worldId,
@@ -182,8 +212,10 @@ export async function peekVillage(villageId: string, db: Tx): Promise<SettledVil
     clay: s.clay,
     iron: s.iron,
     resourcesUpdatedAt: s.at,
+    resourceCapacity: s.capacity,
     worldSpeed: world.speed,
     buildings: levels,
+    rules,
   };
 }
 
@@ -196,6 +228,9 @@ export async function spendResources(
   cost: Resources,
   tx: Tx,
 ): Promise<SettledVillage> {
+  if ([cost.wood, cost.clay, cost.iron].some(value => !Number.isFinite(value) || value < 0)) {
+    throw new GameError("BAD_COST", "Resource costs must be finite and nonnegative");
+  }
   const village = await settleResources(villageId, tx);
   if (village.wood < cost.wood || village.clay < cost.clay || village.iron < cost.iron) {
     throw new GameError("INSUFFICIENT_RESOURCES", "Not enough resources");
@@ -213,8 +248,11 @@ export async function depositResources(
   amount: Resources,
   tx: Tx,
 ): Promise<SettledVillage> {
+  if ([amount.wood, amount.clay, amount.iron].some(value => !Number.isFinite(value) || value < 0)) {
+    throw new GameError("BAD_AMOUNT", "Deposits must be finite and nonnegative");
+  }
   const village = await settleResources(villageId, tx);
-  const cap = warehouseCapacity(village.buildings.WAREHOUSE);
+  const cap = village.resourceCapacity ?? Math.floor(warehouseCapacity(village.buildings.WAREHOUSE) * village.rules.warehouseCapacity);
   const wood = Math.min(cap, village.wood + Math.max(0, amount.wood));
   const clay = Math.min(cap, village.clay + Math.max(0, amount.clay));
   const iron = Math.min(cap, village.iron + Math.max(0, amount.iron));
@@ -228,10 +266,13 @@ export async function depositResources(
  * SPEC-GAP: buildings consume no population (troops only).
  */
 export async function usedPopulation(villageId: string, tx: Tx): Promise<number> {
+  const owner = await tx.village.findUnique({ where: { id: villageId }, select: { playerId: true } });
+  const playerId = owner?.playerId ?? null;
   const [garrison, marching, trainQueue] = await Promise.all([
     // own troops at home + own support stationed elsewhere (origin = this village)
     tx.villageUnit.findMany({
       where: {
+        AND: [{ OR: [{ ownerPlayerId: playerId }, { ownerPlayerId: null }] }],
         OR: [
           { villageId, supportFromVillageId: null },
           { supportFromVillageId: villageId },
@@ -244,6 +285,7 @@ export async function usedPopulation(villageId: string, tx: Tx): Promise<number>
     tx.command.findMany({
       where: {
         status: "MARCHING",
+        ownerPlayerId: playerId,
         OR: [
           { originVillageId: villageId, kind: { not: "RETURN" } },
           { targetVillageId: villageId, kind: "RETURN" },
@@ -268,4 +310,4 @@ export async function usedPopulation(villageId: string, tx: Tx): Promise<number>
   return totalPop(counts);
 }
 
-export const populationCap = (farmLevel: number) => farmCapacity(farmLevel);
+export const populationCap = (farmLevel: number, multiplier = 1) => Math.floor(farmCapacity(farmLevel) * multiplier);

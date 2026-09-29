@@ -72,6 +72,7 @@ export interface BuildOption {
 }
 
 export interface MapVillage {
+  isBot: boolean;
   id: string;
   name: string;
   x: number;
@@ -84,6 +85,8 @@ export interface MapVillage {
 }
 
 export interface Me {
+  isBot: boolean;
+  botEngagementOptIn: boolean;
   id: string;
   name: string;
   points: number;
@@ -109,6 +112,7 @@ export interface ReportRow {
 }
 
 export interface RankingRow {
+  isBot?: boolean;
   rank: number;
   id: string;
   name: string;
@@ -178,6 +182,7 @@ export interface EventRow {
 }
 
 export interface PublicProfile {
+  isBot: boolean;
   id: string;
   name: string;
   points: number;

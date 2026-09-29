@@ -4,6 +4,7 @@ import { router } from "expo-router";
 import { COIN_COST } from "@warband/shared";
 import {
   useJoinWorld,
+  useBotEngagementConsent,
   useMe,
   useMintCoin,
   usePlayerProfile,
@@ -13,6 +14,7 @@ import {
   useWorlds,
 } from "../../src/api/hooks";
 import { api } from "../../src/api/client";
+import { useAdminSession } from "../../src/api/admin";
 import { useSession } from "../../src/stores/session";
 import { useGame } from "../../src/stores/game";
 import { Countdown } from "../../src/components/Countdown";
@@ -20,6 +22,7 @@ import { Button, Card, Heading, Row } from "../../src/components/ui";
 import { colors, spacing } from "../../src/theme";
 
 export default function ProfileScreen() {
+  const adminSession = useAdminSession();
   const { data: me } = useMe();
   const { activeVillageId } = useGame();
   const { data: village } = useVillage(activeVillageId);
@@ -28,6 +31,7 @@ export default function ProfileScreen() {
   const joinWorld = useJoinWorld();
   const switchWorld = useSwitchWorld();
   const shareAttacks = useShareAttacks();
+  const botConsent = useBotEngagementConsent();
   const mintCoin = useMintCoin(activeVillageId);
   const logout = useSession((s) => s.logout);
   const resetGame = useGame((s) => s.reset);
@@ -192,6 +196,36 @@ export default function ProfileScreen() {
           />
         </Row>
       </Card>
+
+      <Card>
+        <Row>
+          <View style={{ flex: 1 }}>
+            <Text style={{ color: colors.text, fontWeight: "600" }}>Opt into computer empire attacks</Text>
+            <Text style={{ color: colors.textDim, fontSize: 11 }}>
+              Records your opt-in for future launches in this world. Worlds that do not
+              require opt-in can still allow attacks. Protection and grace periods apply;
+              existing commands continue.
+            </Text>
+          </View>
+          <Switch
+            accessibilityLabel="Opt into computer empire attacks"
+            value={me.botEngagementOptIn ?? false}
+            disabled={botConsent.isPending}
+            onValueChange={(value) => botConsent.mutate(value)}
+            trackColor={{ true: colors.blue, false: colors.border }}
+          />
+        </Row>
+        {botConsent.isError && <Text accessibilityRole="alert" style={{ color: colors.red, marginTop: spacing.sm }}>
+          {botConsent.error instanceof Error ? botConsent.error.message : "Consent could not be updated. Try again."}
+        </Text>}
+      </Card>
+
+      {adminSession.isSuccess && adminSession.data?.role === "ADMIN" && (
+        <Card>
+          <Heading>Administration</Heading>
+          <Button title="Manage computer empires" onPress={() => router.push("/(admin)/bots")} />
+        </Card>
+      )}
 
       <Button
         title="Log out"

@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import {
+  DEFAULT_BOT_CONFIG,
   allianceMessageSchema,
   createAllianceSchema,
   cursorQuerySchema,
@@ -18,7 +19,9 @@ import { isClean, makeRateLimiter } from "../lib/moderation";
 import { authenticate } from "../plugins/auth";
 import { GameError, settleResources } from "../services/economy";
 import { createCommand } from "../services/commands";
+import { storedRules } from "../services/rules";
 import { parse, sendError } from "./helpers";
+import { createPlayerAlliance, applyToAlliance, acceptAllianceInvitation } from "../services/alliances";
 
 export const MAX_MEMBERS = 40; // Doc 02 §3
 export const REJOIN_COOLDOWN_HOURS = 24;
@@ -63,7 +66,7 @@ async function joinAlliance(tx: Tx, playerId: string, allianceId: string) {
 async function expelMemberSupport(tx: Tx, playerId: string, allianceId: string) {
   const stacks = await tx.villageUnit.findMany({
     where: {
-      supportFromVillage: { playerId },
+      ownerPlayerId: playerId, supportFromVillageId: { not: null },
       village: { player: { allianceId } },
     },
     select: { villageId: true },
@@ -78,18 +81,19 @@ async function expelMemberSupport(tx: Tx, playerId: string, allianceId: string) 
     await settleResources(villageId, tx);
     // expel only this player's stacks: temporarily narrow via targeted expel
     const mine = await tx.villageUnit.findMany({
-      where: { villageId, supportFromVillage: { playerId } },
+      where: { villageId, ownerPlayerId: playerId, supportFromVillageId: { not: null } },
       include: { supportFromVillage: { select: { id: true, playerId: true, x: true, y: true, worldId: true } } },
     });
     if (mine.length === 0) continue;
     // reuse expelAllSupport shape: build RETURN per origin village
     const grouped = new Map<string, typeof mine>();
     for (const s of mine) {
-      const key = s.supportFromVillage!.id;
+      const key = `${s.supportFromVillage!.id}:${JSON.stringify(storedRules(s.ruleSnapshot) ?? DEFAULT_BOT_CONFIG.mechanics)}`;
       grouped.set(key, [...(grouped.get(key) ?? []), s]);
     }
     for (const [, stacksForOrigin] of grouped) {
       const origin = stacksForOrigin[0].supportFromVillage!;
+      const rules = storedRules(stacksForOrigin[0].ruleSnapshot) ?? DEFAULT_BOT_CONFIG.mechanics;
       const host = await tx.village.findUniqueOrThrow({
         where: { id: villageId },
         select: { x: true, y: true, worldId: true },
@@ -104,14 +108,15 @@ async function expelMemberSupport(tx: Tx, playerId: string, allianceId: string) 
         kind: "RETURN",
         originVillageId: villageId,
         targetVillageId: origin.id,
-        ownerPlayerId: origin.playerId,
+        ownerPlayerId: playerId,
         units,
         travelMs: travelTimeMs(
           { x: host.x, y: host.y },
           { x: origin.x, y: origin.y },
           slowestSpeed(units),
-          world.speed,
+          world.speed * rules.armyMovement,
         ),
+        ruleSnapshot: rules,
       });
       jobs.push({ entityId: ret.command.id, delayMs: ret.delayMs });
     }
@@ -156,31 +161,7 @@ export function allianceRoutes(app: FastifyInstance) {
       if (!isClean(body.tag) || !isClean(body.name)) {
         throw new GameError("PROFANITY", "Choose a different tag or name");
       }
-      const alliance = await gameTx(async (tx) => {
-        const me = await loadMember(tx, req.playerId);
-        if (me.allianceId) throw new GameError("ALREADY_IN_ALLIANCE", "Leave your alliance first");
-        if (me.allianceJoinCooldownUntil && me.allianceJoinCooldownUntil > now()) {
-          throw new GameError("COOLDOWN", "You recently left an alliance — wait 24h");
-        }
-        if (
-          me.lastAllianceCreatedAt &&
-          now().getTime() - me.lastAllianceCreatedAt.getTime() < CREATE_COOLDOWN_DAYS * 86_400_000
-        ) {
-          throw new GameError("COOLDOWN", "You can only create one alliance per week");
-        }
-        const tagTaken = await tx.alliance.findFirst({
-          where: { worldId: me.worldId, tag: { equals: body.tag, mode: "insensitive" } },
-        });
-        if (tagTaken) throw new GameError("TAG_TAKEN", "Tag already in use");
-        const alliance = await tx.alliance.create({
-          data: { worldId: me.worldId, tag: body.tag, name: body.name },
-        });
-        await tx.player.update({
-          where: { id: me.id },
-          data: { allianceId: alliance.id, role: "LEADER", lastAllianceCreatedAt: now() },
-        });
-        return alliance;
-      });
+      const alliance = await gameTx(tx => createPlayerAlliance(tx, req.playerId, body));
       refreshAllianceRoom(req.playerId, null, alliance.id);
       return reply.code(201).send({ alliance });
     } catch (err) {
@@ -265,25 +246,7 @@ export function allianceRoutes(app: FastifyInstance) {
 
   app.post<{ Params: { id: string } }>("/alliances/:id/applications", async (req, reply) => {
     try {
-      await gameTx(async (tx) => {
-        const me = await loadMember(tx, req.playerId);
-        if (me.allianceId) throw new GameError("ALREADY_IN_ALLIANCE", "Leave your alliance first");
-        if (me.allianceJoinCooldownUntil && me.allianceJoinCooldownUntil > now()) {
-          throw new GameError("COOLDOWN", "You recently left an alliance — wait 24h");
-        }
-        const alliance = await tx.alliance.findUnique({ where: { id: req.params.id } });
-        if (!alliance || alliance.worldId !== me.worldId) throw new GameError("NOT_FOUND", "Alliance not found");
-        await tx.allianceInvite.upsert({
-          where: { allianceId_playerId: { allianceId: req.params.id, playerId: me.id } },
-          create: {
-            allianceId: req.params.id,
-            playerId: me.id,
-            kind: "APPLICATION",
-            expiresAt: addMs(now(), INVITE_EXPIRY_HOURS * 3_600_000),
-          },
-          update: { kind: "APPLICATION", expiresAt: addMs(now(), INVITE_EXPIRY_HOURS * 3_600_000) },
-        });
-      });
+      await gameTx(tx => applyToAlliance(tx, req.playerId, req.params.id));
       return reply.code(201).send({ ok: true });
     } catch (err) {
       return sendError(reply, err);
@@ -320,31 +283,7 @@ export function allianceRoutes(app: FastifyInstance) {
   // Accept/decline — works for both invite (player accepts) and application (officer accepts)
   app.post<{ Params: { id: string } }>("/invites/:id/accept", async (req, reply) => {
     try {
-      const joined = await gameTx(async (tx) => {
-        const invite = await tx.allianceInvite.findUnique({
-          where: { id: req.params.id },
-          include: { player: true },
-        });
-        if (!invite || invite.expiresAt < now()) throw new GameError("NOT_FOUND", "Invite expired");
-        const me = await loadMember(tx, req.playerId);
-        if (invite.kind === "INVITE") {
-          if (invite.playerId !== me.id) throw new GameError("FORBIDDEN", "Not your invite");
-          if (me.allianceId) throw new GameError("ALREADY_IN_ALLIANCE", "Leave your alliance first");
-          if (me.allianceJoinCooldownUntil && me.allianceJoinCooldownUntil > now()) {
-            throw new GameError("COOLDOWN", "You recently left an alliance — wait 24h");
-          }
-          await joinAlliance(tx, me.id, invite.allianceId);
-          return { playerId: me.id, allianceId: invite.allianceId, name: me.name };
-        }
-        // APPLICATION: acceptor must be officer of the alliance
-        requireOfficer(me, invite.allianceId);
-        if (invite.player.allianceId) {
-          await tx.allianceInvite.delete({ where: { id: invite.id } });
-          throw new GameError("ALREADY_IN_ALLIANCE", "Player joined another alliance");
-        }
-        await joinAlliance(tx, invite.playerId, invite.allianceId);
-        return { playerId: invite.playerId, allianceId: invite.allianceId, name: invite.player.name };
-      });
+      const joined = await gameTx(tx => acceptAllianceInvitation(tx, req.playerId, req.params.id));
       refreshAllianceRoom(joined.playerId, null, joined.allianceId);
       emitToAlliance(joined.allianceId, "alliance:member-joined", { playerId: joined.playerId, name: joined.name });
       emitToPlayer(joined.playerId, "alliance:joined", { allianceId: joined.allianceId });

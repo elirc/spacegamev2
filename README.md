@@ -48,12 +48,14 @@ Point the app at your machine: set `EXPO_PUBLIC_API_URL=http://<your-lan-ip>:300
 ```sh
 pnpm test          # everything (turbo)
 pnpm --filter @warband/shared test   # formula snapshots (levels 1–25) + combat engine
-pnpm --filter @warband/server test   # conquest edge cases + integration suite
+pnpm --filter @warband/server test   # isolated pure tests; no database imports
+pnpm --filter @warband/server test:integration # disposable Postgres + Redis, requires Docker
+pnpm --filter @warband/server bench:bots       # 500 bots, 3 villages each, disposable fixture
 ```
 
-The server integration suite (race test, battle end-to-end, conquest, rimming,
-alliances) needs Postgres + Redis and **skips itself cleanly** when they're not
-reachable.
+The integration runner provisions fresh Postgres and Redis containers, applies
+migrations, runs the suite, and removes its containers. Required infrastructure
+failures fail the run. It never uses the ordinary application database or queues.
 
 ## Engineering rules (Doc 01 §10 — enforced in code)
 
@@ -63,18 +65,27 @@ reachable.
    applying effects.
 3. Client time is cosmetic — all countdowns render server timestamps.
 4. Everything is UTC; `worldSpeed` is applied at scheduling time.
-5. Same-tick battles resolve in `(arrivesAt, departedAt, id)` order, worker
-   concurrency 1.
+5. Same-tick battles resolve in `(arrivesAt, departedAt, id)` order under locks,
+   including when workers run concurrently.
 6. On boot, `reconcile()` resolves overdue timers and re-schedules future jobs
    (deterministic BullMQ jobIds make re-adds no-ops). Redis schedules; Postgres
    is the truth.
 
 ## Admin
 
-Set `role = 'ADMIN'` on a `User` row, then use the 5 endpoints under `/admin/*`
-(ban, rename, inspect, adjust-resources w/ audit log, broadcast). Premium hooks
+Set `role = 'ADMIN'` on an authorized human `User` row. The profile screen then
+opens the computer-empire console, with world controls, profiles, weighted
+spawning, individual configuration, diagnostics, and rollback. Existing moderation
+endpoints remain under `/admin/*`. Premium hooks
 exist (`User.premiumUntil`, `getQueueSlots`, `requirePremium`) but nothing
 sells premium in v1.
+
+Computer empires start disabled globally and per world. Their decisions use the
+ordinary game services; custom rate/cost/combat advantages are explicit settings.
+See [the operator guide](docs/autonomous-empires-operations.md),
+[the improved project prompt](docs/autonomous-empires-prompt.md), and
+[the implementation and verification report](docs/autonomous-empires-status.md).
+The [engineering plan](docs/autonomous-empires-plan.md) records the original design.
 
 ## Full loop (definition of done)
 

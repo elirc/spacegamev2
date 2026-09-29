@@ -9,6 +9,8 @@ import { miscRoutes } from "./routes/misc";
 import { allianceRoutes } from "./routes/alliances";
 import { communityRoutes } from "./routes/community";
 import { adminRoutes } from "./routes/admin";
+import { adminBotRoutes } from "./routes/admin-bots";
+import { adminBotOpsRoutes } from "./routes/admin-bot-ops";
 
 /** Build the Fastify app (no listen, no workers) — shared by boot and tests. */
 export async function buildApp(options: { logger?: boolean } = {}) {
@@ -30,6 +32,8 @@ export async function buildApp(options: { logger?: boolean } = {}) {
   await app.register(async (scope) => allianceRoutes(scope));
   await app.register(async (scope) => communityRoutes(scope));
   await app.register(async (scope) => adminRoutes(scope));
+  await app.register(async (scope) => adminBotRoutes(scope));
+  await app.register(async (scope) => adminBotOpsRoutes(scope));
 
   return app;
 }

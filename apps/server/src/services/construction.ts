@@ -1,5 +1,6 @@
 import {
   BUILDINGS,
+  DEFAULT_BOT_CONFIG,
   buildCostFor,
   buildTimeSecFor,
   getQueueSlots,
@@ -10,6 +11,7 @@ import type { Tx } from "../lib/prisma";
 import { jobIdFor, removeGameJob, scheduleGameJob } from "../lib/queues";
 import { addMs, msUntil, now } from "../lib/time";
 import { GameError, depositResources, settleResources, spendResources } from "./economy";
+import { adjustedCost, storedRules, storedBuildTiming, storedCost } from "./rules";
 
 /**
  * Queue a building upgrade (Doc 01 §6.3). Called inside gameTx; the caller
@@ -30,10 +32,11 @@ export async function queueBuild(
   }
   const queue = await tx.buildQueueItem.findMany({
     where: { villageId },
-    orderBy: { completesAt: "asc" },
+    orderBy: [{ completesAt: "asc" }, { id: "asc" }],
   });
 
-  const slots = getQueueSlots({ premiumUntil: requester.premiumUntil });
+  const slots = village.rules.buildQueueSlots === 2
+    ? getQueueSlots({ premiumUntil: requester.premiumUntil }) : village.rules.buildQueueSlots;
   if (queue.length >= slots) throw new GameError("QUEUE_FULL", "Build queue is full");
 
   // Target level accounts for upgrades already queued for this building
@@ -50,14 +53,14 @@ export async function queueBuild(
     }
   }
 
-  const cost = buildCostFor(type, targetLevel);
+  const cost = adjustedCost(buildCostFor(type, targetLevel), village.rules.buildCost);
   await spendResources(villageId, cost, tx);
 
   // Sequential queue: starts when the previous item completes
   const at = now();
   const lastCompletes = queue.length > 0 ? queue[queue.length - 1].completesAt : at;
   const startsAt = lastCompletes > at ? lastCompletes : at;
-  const durationSec = buildTimeSecFor(type, targetLevel, village.buildings.HQ, village.worldSpeed);
+  const durationSec = Math.max(1, buildTimeSecFor(type, targetLevel, village.buildings.HQ, village.worldSpeed * village.rules.construction));
   const completesAt = addMs(startsAt, durationSec * 1000);
 
   const item = await tx.buildQueueItem.create({
@@ -68,6 +71,8 @@ export async function queueBuild(
       startsAt,
       completesAt,
       jobId: "", // set below with deterministic id
+      paidCost: cost,
+      ruleSnapshot: { mechanics: { ...village.rules }, buildTiming: { hqLevel: village.buildings.HQ, worldSpeed: village.worldSpeed } },
     },
   });
   const jobId = jobIdFor("build.complete", item.id);
@@ -94,42 +99,47 @@ export async function cancelBuild(itemId: string, playerId: string, tx: Tx) {
   // while we waited for the lock.
   const item = await tx.buildQueueItem.findUnique({ where: { id: itemId } });
   if (!item) throw new GameError("NOT_FOUND", "Queue item not found");
+  if (item.completesAt <= now()) throw new GameError("ALREADY_COMPLETED", "This upgrade has already completed");
 
-  const cost = buildCostFor(item.buildingType as BuildingType, item.targetLevel);
+  const itemRules = storedRules(item.ruleSnapshot) ?? DEFAULT_BOT_CONFIG.mechanics;
+  const cost = storedCost(item.paidCost) ?? adjustedCost(buildCostFor(item.buildingType as BuildingType, item.targetLevel), itemRules.buildCost);
   await tx.buildQueueItem.delete({ where: { id: itemId } });
   // 90% refund for the cancelled item itself (Doc 01 §6.3)
   const refund = { wood: cost.wood * 0.9, clay: cost.clay * 0.9, iron: cost.iron * 0.9 };
 
   const remaining = await tx.buildQueueItem.findMany({
     where: { villageId: village.id },
-    orderBy: { completesAt: "asc" },
+    orderBy: [{ completesAt: "asc" }, { id: "asc" }],
   });
   const at = now();
   let cursor = at;
   const rescheduled: Array<{ id: string; jobId: string; delayMs: number }> = [];
   for (const q of remaining) {
+    const queueRules = storedRules(q.ruleSnapshot) ?? DEFAULT_BOT_CONFIG.mechanics;
     // Later upgrades of the SAME building shift down one level (the cancelled
     // level no longer exists beneath them); refund the price difference in
     // full — it's a repricing, not a cancellation.
     let targetLevel = q.targetLevel;
     if (q.buildingType === item.buildingType && q.targetLevel > item.targetLevel) {
       targetLevel = q.targetLevel - 1;
-      const oldCost = buildCostFor(q.buildingType as BuildingType, q.targetLevel);
-      const newCost = buildCostFor(q.buildingType as BuildingType, targetLevel);
+      const oldCost = storedCost(q.paidCost) ?? adjustedCost(buildCostFor(q.buildingType as BuildingType, q.targetLevel), queueRules.buildCost);
+      const newCost = adjustedCost(buildCostFor(q.buildingType as BuildingType, targetLevel), queueRules.buildCost);
       refund.wood += oldCost.wood - newCost.wood;
       refund.clay += oldCost.clay - newCost.clay;
       refund.iron += oldCost.iron - newCost.iron;
     }
-    const durationSec = buildTimeSecFor(
-      q.buildingType as BuildingType,
-      targetLevel,
-      village.buildings.HQ,
-      village.worldSpeed,
-    );
+    const originalDurationMs = q.completesAt.getTime() - q.startsAt.getTime();
+    const timing = storedBuildTiming(q.ruleSnapshot);
+    const durationMs = targetLevel === q.targetLevel ? originalDurationMs : timing
+      ? Math.max(1, buildTimeSecFor(q.buildingType as BuildingType, targetLevel, timing.hqLevel,
+        timing.worldSpeed * queueRules.construction)) * 1000
+      // Legacy queues lack their exact HQ/world basis: retain captured duration
+      // and scale only the level component instead of applying current bonuses.
+      : Math.max(1000, Math.round(originalDurationMs * Math.pow(1.18, targetLevel - q.targetLevel)));
     // An item already under construction keeps its start time (progress is
     // never reset by cancelling something behind it)
     const startsAt = q.startsAt <= at ? q.startsAt : cursor;
-    const completesAt = addMs(startsAt, durationSec * 1000);
+    const completesAt = addMs(startsAt, Math.max(1000, durationMs));
     cursor = completesAt;
 
     const changed =
@@ -139,7 +149,8 @@ export async function cancelBuild(itemId: string, playerId: string, tx: Tx) {
     if (changed) {
       await tx.buildQueueItem.update({
         where: { id: q.id },
-        data: { startsAt, completesAt, targetLevel },
+        data: { startsAt, completesAt, targetLevel,
+          ...(targetLevel !== q.targetLevel ? { paidCost: adjustedCost(buildCostFor(q.buildingType as BuildingType, targetLevel), queueRules.buildCost) } : {}) },
       });
       rescheduled.push({ id: q.id, jobId: q.jobId, delayMs: msUntil(completesAt) });
     }

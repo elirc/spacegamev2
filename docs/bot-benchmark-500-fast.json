@@ -1,0 +1,99 @@
+{
+  "measurementStatus": "SUPERSEDED for decision load: fixture owned three villages but an observer paging bug exposed only one per first decision. Do not cite as three-village decision capacity. Only the separate successful admin measurement in bot-benchmark-1000-stress.json independently enumerated all owned villages; failed preliminary admin probes do not measure apply.",
+  "scenario": "one-sweep-standard-assets",
+  "count": 500,
+  "worldCount": 1,
+  "villagesPerBot": 3,
+  "development": 10,
+  "concurrency": 2,
+  "seedMs": 780.6078,
+  "durationMs": 41366.851899999994,
+  "decisionsPerSecond": 12.086972467924253,
+  "decisionMs": {
+    "p50": 136.65539999999964,
+    "p95": 183.53450000000066,
+    "p99": 220.16760000000068
+  },
+  "dueLagMs": {
+    "p50": 19914,
+    "p95": 38893,
+    "max": 41023
+  },
+  "humanGetMeMs": {
+    "coldFirst": 42.18809999999985,
+    "warmupExcluded": 5,
+    "baselineSamples": 100,
+    "baselineP95": 24.551500000000033,
+    "concurrentP95": 25.085699999999633,
+    "samples": 900
+  },
+  "manualClaims": {
+    "batchLimit": 32,
+    "calls": 16,
+    "totalMs": 69.53049999999803,
+    "p95Ms": 10.188799999999901
+  },
+  "eventLoopMs": {
+    "p95": 26.116095,
+    "max": 33.980415
+  },
+  "processMemory": {
+    "rss": 360992768,
+    "heapTotal": 265039872,
+    "heapUsed": 137802328,
+    "external": 6593492,
+    "arrayBuffers": 3178209
+  },
+  "processCpuMs": {
+    "user": 24625,
+    "system": 17219
+  },
+  "actions": [
+    {
+      "_count": 500,
+      "status": "SUCCEEDED"
+    }
+  ],
+  "queues": {
+    "active": 0,
+    "completed": 0,
+    "delayed": 500,
+    "failed": 0,
+    "paused": 0,
+    "prioritized": 0,
+    "waiting": 0,
+    "waiting-children": 0
+  },
+  "adminWorldConfig": {
+    "bots": 500,
+    "villagesPerBot": 3,
+    "operations": [
+      {
+        "operation": "preview",
+        "elapsedMs": 8.995100000000093,
+        "statusCode": 400,
+        "affectedCount": null,
+        "changedControllers": 0,
+        "error": {
+          "code": "VALIDATION",
+          "message": "settings.defaults.developmentSpeed: Invalid input"
+        }
+      },
+      {
+        "operation": "apply",
+        "elapsedMs": 6.754399999997986,
+        "statusCode": 400,
+        "affectedCount": null,
+        "changedControllers": 0,
+        "error": {
+          "code": "VALIDATION",
+          "message": "settings.defaults.developmentSpeed: Invalid input"
+        }
+      }
+    ]
+  },
+  "measuredAt": "2026-09-29T15:56:41.013Z",
+  "platform": "win32/x64",
+  "node": "v24.21.0",
+  "limitations": "Synthetic standard-asset multi-village fixture; single sweep in disposable local Docker; HTTP inject; manual 32-row claims and direct worker calls bypass scheduler/decision queue (default scheduler admits 4/world/second); no game completion workers, sustained capacity, external network, DB CPU or lock-wait claim. Admin timing, when enabled, occurs after sweep. Percentiles use nearest rank; 5 warmup HTTP requests excluded."
+}

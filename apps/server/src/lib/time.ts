@@ -1,5 +1,11 @@
 /** All game time is UTC. worldSpeed is applied at scheduling time (Doc 01 §10.4). */
-export const now = () => new Date();
+import { AsyncLocalStorage } from "node:async_hooks";
+
+const eventTime = new AsyncLocalStorage<number>();
+export const now = () => new Date(eventTime.getStore() ?? Date.now());
+
+/** Replay a committed timer at its scheduled instant, isolated from other workers. */
+export const atGameTime = <T>(at: Date, work: () => T): T => eventTime.run(at.getTime(), work);
 
 export const addMs = (date: Date, ms: number) => new Date(date.getTime() + ms);
 

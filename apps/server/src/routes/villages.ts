@@ -13,15 +13,12 @@ import {
   warehouseCapacity,
   type BuildingType,
 } from "@warband/shared";
-import { gameTx, prisma } from "../lib/prisma";
-import { scheduleGameJob } from "../lib/queues";
+import { prisma } from "../lib/prisma";
 import { authenticate } from "../plugins/auth";
-import { queueBuild, cancelBuild, applyCancelBuildJobs } from "../services/construction";
 import { GameError, peekVillage, usedPopulation } from "../services/economy";
-import { queueTrain } from "../services/training";
-import { mintCoin } from "../services/conquest";
-import { onTutorialEvent } from "../services/tutorial";
+import { executePlayerAction } from "../services/actions";
 import { parse, sendError } from "./helpers";
+import { adjustedCost } from "../services/rules";
 
 /**
  * Read-only view: no transaction, no row lock, no writes. Views used to run
@@ -69,13 +66,13 @@ async function villageView(villageId: string, playerId: string) {
     wood: Math.floor(village.wood),
     clay: Math.floor(village.clay),
     iron: Math.floor(village.iron),
-    capacity: warehouseCapacity(village.buildings.WAREHOUSE),
+    capacity: Math.floor(warehouseCapacity(village.buildings.WAREHOUSE) * village.rules.warehouseCapacity),
     popUsed: used,
-    popCap: farmCapacity(village.buildings.FARM),
+    popCap: Math.floor(farmCapacity(village.buildings.FARM) * village.rules.farmCapacity),
     rates: {
-      wood: productionPerHour(village.buildings.TIMBER, village.worldSpeed),
-      clay: productionPerHour(village.buildings.CLAY, village.worldSpeed),
-      iron: productionPerHour(village.buildings.IRON, village.worldSpeed),
+      wood: productionPerHour(village.buildings.TIMBER, village.worldSpeed) * village.rules.production,
+      clay: productionPerHour(village.buildings.CLAY, village.worldSpeed) * village.rules.production,
+      iron: productionPerHour(village.buildings.IRON, village.worldSpeed) * village.rules.production,
     },
     buildQueue,
     trainQueue,
@@ -127,9 +124,9 @@ export function villageRoutes(app: FastifyInstance) {
           currentLevel: view.buildings[type],
           targetLevel: targetLevel <= config.maxLevel ? targetLevel : null,
           maxLevel: config.maxLevel,
-          cost: targetLevel <= config.maxLevel ? buildCostFor(type, targetLevel) : null,
+          cost: targetLevel <= config.maxLevel ? adjustedCost(buildCostFor(type, targetLevel), view.rules.buildCost) : null,
           timeSec: targetLevel <= config.maxLevel
-            ? buildTimeSecFor(type, targetLevel, view.buildings.HQ, view.worldSpeed)
+            ? Math.max(1, buildTimeSecFor(type, targetLevel, view.buildings.HQ, view.worldSpeed * view.rules.construction))
             : null,
           requires: config.requires,
           requirementsMet,
@@ -137,7 +134,7 @@ export function villageRoutes(app: FastifyInstance) {
       });
       return reply.send({
         options,
-        queueSlots: getQueueSlots({ premiumUntil: req.premiumUntil }),
+        queueSlots: view.rules.buildQueueSlots === 2 ? getQueueSlots({ premiumUntil: req.premiumUntil }) : view.rules.buildQueueSlots,
         queueUsed: view.buildQueue.length,
       });
     } catch (err) {
@@ -148,18 +145,9 @@ export function villageRoutes(app: FastifyInstance) {
   app.post<{ Params: { id: string } }>("/villages/:id/build", async (req, reply) => {
     try {
       const body = parse(buildSchema, req.body);
-      const result = await gameTx(async (tx) => {
-        const r = await queueBuild(
-          req.params.id,
-          body.type,
-          { playerId: req.playerId, premiumUntil: req.premiumUntil },
-          tx,
-        );
-        await onTutorialEvent(req.playerId, req.params.id, { kind: "build", buildingType: body.type }, tx);
-        return r;
-      });
-      await scheduleGameJob("build.complete", result.item.id, result.delayMs);
-      return reply.code(201).send({ item: result.item });
+      return reply.code(201).send(await executePlayerAction(req.playerId, {
+        kind: "BUILD", villageId: req.params.id, buildingType: body.type,
+      }, req.premiumUntil));
     } catch (err) {
       return sendError(reply, err);
     }
@@ -167,9 +155,7 @@ export function villageRoutes(app: FastifyInstance) {
 
   app.delete<{ Params: { itemId: string } }>("/build-queue/:itemId", async (req, reply) => {
     try {
-      const result = await gameTx((tx) => cancelBuild(req.params.itemId, req.playerId, tx));
-      await applyCancelBuildJobs(result);
-      return reply.send({ ok: true });
+      return reply.send(await executePlayerAction(req.playerId, { kind: "CANCEL_BUILD", queueItemId: req.params.itemId }));
     } catch (err) {
       return sendError(reply, err);
     }
@@ -178,25 +164,9 @@ export function villageRoutes(app: FastifyInstance) {
   app.post<{ Params: { id: string } }>("/villages/:id/train", async (req, reply) => {
     try {
       const body = parse(trainSchema, req.body);
-      const result = await gameTx(async (tx) => {
-        const village = await tx.village.findUnique({
-          where: { id: req.params.id },
-          select: { playerId: true },
-        });
-        if (!village || village.playerId !== req.playerId) {
-          throw new GameError("FORBIDDEN", "Not your village");
-        }
-        const r = await queueTrain(req.params.id, body.unitType, body.count, tx, req.playerId);
-        await onTutorialEvent(
-          req.playerId,
-          req.params.id,
-          { kind: "train", unitType: body.unitType, count: body.count },
-          tx,
-        );
-        return r;
-      });
-      await scheduleGameJob("train.complete", result.item.id, result.delayMs);
-      return reply.code(201).send({ item: result.item });
+      return reply.code(201).send(await executePlayerAction(req.playerId, {
+        kind: "TRAIN", villageId: req.params.id, unitType: body.unitType, count: body.count,
+      }));
     } catch (err) {
       return sendError(reply, err);
     }
@@ -205,17 +175,7 @@ export function villageRoutes(app: FastifyInstance) {
   // Doc 03 §8
   app.post<{ Params: { id: string } }>("/villages/:id/mint-coin", async (req, reply) => {
     try {
-      const coins = await gameTx(async (tx) => {
-        const village = await tx.village.findUnique({
-          where: { id: req.params.id },
-          select: { playerId: true },
-        });
-        if (!village || village.playerId !== req.playerId) {
-          throw new GameError("FORBIDDEN", "Not your village");
-        }
-        return mintCoin(req.params.id, req.playerId, tx);
-      });
-      return reply.send({ coinsMinted: coins });
+      return reply.send(await executePlayerAction(req.playerId, { kind: "MINT", villageId: req.params.id }));
     } catch (err) {
       return sendError(reply, err);
     }

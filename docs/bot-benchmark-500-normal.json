@@ -1,0 +1,61 @@
+{
+  "measurementStatus": "SUPERSEDED for decision load: fixture owned three villages but an observer paging bug exposed only one per first decision. Do not cite as three-village decision capacity. Only the separate successful admin measurement in bot-benchmark-1000-stress.json independently enumerated all owned villages; failed preliminary admin probes do not measure apply.",
+  "scenario": "one-sweep-standard-assets",
+  "count": 500,
+  "villagesPerBot": 3,
+  "development": 1,
+  "concurrency": 2,
+  "seedMs": 786.9874,
+  "durationMs": 38070.3808,
+  "decisionsPerSecond": 13.133569706767943,
+  "decisionMs": {
+    "p50": 124.31169999999838,
+    "p95": 151.26499999999942,
+    "p99": 203.79140000000007
+  },
+  "dueLagMs": {
+    "p50": 19981,
+    "p95": 36607,
+    "max": 38430
+  },
+  "humanGetMeMs": {
+    "baselineP95": 53.3090000000002,
+    "concurrentP95": 23.01640000000043,
+    "samples": 850
+  },
+  "eventLoopMs": {
+    "p95": 25.067519,
+    "max": 32.227327
+  },
+  "processMemory": {
+    "rss": 358223872,
+    "heapTotal": 225980416,
+    "heapUsed": 91700632,
+    "external": 5349336,
+    "arrayBuffers": 1934053
+  },
+  "processCpuMs": {
+    "user": 22844,
+    "system": 16375
+  },
+  "actions": [
+    {
+      "_count": 500,
+      "status": "SUCCEEDED"
+    }
+  ],
+  "queues": {
+    "active": 0,
+    "completed": 0,
+    "delayed": 500,
+    "failed": 0,
+    "paused": 0,
+    "prioritized": 0,
+    "waiting": 0,
+    "waiting-children": 0
+  },
+  "measuredAt": "2026-09-29T15:53:16.578Z",
+  "platform": "win32/x64",
+  "node": "v24.21.0",
+  "limitations": "Synthetic standard-asset multi-village fixture; single sweep in disposable local Docker; HTTP inject; no sustained capacity, external network, DB CPU or lock-wait claim."
+}

@@ -23,6 +23,33 @@ const scaleLosses = (units: UnitCounts, lossFraction: number) => {
   return { losses, survivors };
 };
 
+export interface BattleModifiers {
+  attack?: number;
+  defenderStacks?: Array<{ units: UnitCounts; defense: number }>;
+}
+
+/** Allocate aggregate casualties without losing or creating troops through stack rounding. */
+export function allocateStackLosses(
+  stacks: Array<{ id: string; unitType: string; count: number }>, losses: UnitCounts,
+): Record<string, number> {
+  const result: Record<string, number> = {};
+  for (const type of new Set(stacks.map(stack => stack.unitType))) {
+    const group = stacks.filter(stack => stack.unitType === type).sort((a, b) => a.id.localeCompare(b.id));
+    const total = group.reduce((sum, stack) => sum + stack.count, 0);
+    const lost = Math.min(total, Math.max(0, losses[type as UnitType] ?? 0));
+    let assigned = 0;
+    const fractions = group.map(stack => {
+      const exact = total ? lost * stack.count / total : 0;
+      const count = Math.floor(exact);
+      result[stack.id] = count;
+      assigned += count;
+      return { id: stack.id, fraction: exact - count };
+    }).sort((a, b) => b.fraction - a.fraction || a.id.localeCompare(b.id));
+    for (let i = 0; assigned < lost && i < fractions.length; i++, assigned++) result[fractions[i].id]++;
+  }
+  return result;
+}
+
 /**
  * Deterministic battle resolution per Doc 01 §2.5. Pure function — no DB, no IO.
  *
@@ -33,7 +60,10 @@ export function resolveBattle(
   defenders: UnitCounts,
   wallLevel: number,
   luck: number,
+  modifiers: BattleModifiers = {},
 ): BattleResult {
+  const attackModifier = modifiers.attack ?? 1;
+  if (!Number.isFinite(attackModifier) || attackModifier < 0.5 || attackModifier > 2) throw new RangeError("Invalid attack modifier");
   const clampedLuck = Math.max(-LUCK_RANGE, Math.min(LUCK_RANGE, luck));
 
   // 1. Attacker power split into infantry/cavalry classes
@@ -48,16 +78,21 @@ export function resolveBattle(
   const rawAtk = infAtk + cavAtk;
 
   // 3. Luck applied to attacker power
-  const atkPower = rawAtk * (1 + clampedLuck);
+  const atkPower = rawAtk * attackModifier * (1 + clampedLuck);
 
   // 2. Defender power weighted by attacker class mix, × wall multiplier + flat bonus
   const infShare = rawAtk > 0 ? infAtk / rawAtk : 1;
   const cavShare = 1 - infShare;
   let baseDef = 0;
-  for (const [type, count] of Object.entries(defenders)) {
-    if (!count || count <= 0) continue;
-    const stats = UNITS[type as UnitType];
-    baseDef += (stats.defInf * infShare + stats.defCav * cavShare) * count;
+  const defenseGroups = modifiers.defenderStacks?.some(group => group.defense !== 1)
+    ? modifiers.defenderStacks : [{ units: defenders, defense: 1 }];
+  for (const group of defenseGroups) {
+    if (!Number.isFinite(group.defense) || group.defense < 0.5 || group.defense > 2) throw new RangeError("Invalid defense modifier");
+    for (const [type, count] of Object.entries(group.units)) {
+      if (!count || count <= 0) continue;
+      const stats = UNITS[type as UnitType];
+      baseDef += (stats.defInf * infShare + stats.defCav * cavShare) * count * group.defense;
+    }
   }
   const defPower = baseDef * wallMultiplier(wallLevel) + wallFlatBonus(wallLevel);
 

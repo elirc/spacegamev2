@@ -7,3 +7,7 @@ export * from "./config/conquest";
 export * from "./config/market";
 export * from "./config/premium";
 export * from "./schemas";
+export * from "./bot-types";
+export * from "./schemas/bots";
+export * from "./config/bots";
+export * from "./bots";

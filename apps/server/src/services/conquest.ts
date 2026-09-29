@@ -6,6 +6,7 @@ import {
 } from "@warband/shared";
 import type { Tx } from "../lib/prisma";
 import { GameError, spendResources } from "./economy";
+import { adjustedCost, rulesForPlayer } from "./rules";
 
 /**
  * Living nobles for a player = garrisoned in their villages (own stacks) +
@@ -43,7 +44,8 @@ export async function mintCoin(villageId: string, playerId: string, tx: Tx) {
     where: { villageId, type: "ACADEMY", level: { gte: 1 } },
   });
   if (!academy) throw new GameError("REQUIREMENTS_UNMET", "This village has no Academy");
-  const village = await spendResources(villageId, COIN_COST, tx);
+  const rules = await rulesForPlayer(playerId, tx);
+  const village = await spendResources(villageId, adjustedCost(COIN_COST, rules.coinCost), tx);
   // Re-check ownership under the row lock — the route's pre-lock check can
   // race a conquest committing in between.
   if (village.playerId !== playerId) throw new GameError("FORBIDDEN", "Not your village");

@@ -16,6 +16,7 @@ datasource db {
 model User {
   id            String    @id @default(uuid())
   email         String    @unique
+  accountKind   String    @default("HUMAN") // HUMAN | COMPUTER; immutable after creation
   passwordHash  String
   expoPushToken String?
   premiumUntil  DateTime? // Doc 05 §1 hook — nothing sells it yet
@@ -28,44 +29,48 @@ model User {
 }
 
 model World {
-  id        String   @id @default(uuid())
-  name      String
-  speed     Float    @default(1.0)
-  size      Int      @default(500)
-  status    String   @default("OPEN") // OPEN | CLOSED | ARCHIVED (Doc 05 §2)
-  startedAt DateTime @default(now())
-  players   Player[]
-  villages  Village[]
-  alliances Alliance[]
-  events    Event[]
-  messages  WorldMessage[]
+  id          String          @id @default(uuid())
+  name        String
+  speed       Float           @default(1.0)
+  size        Int             @default(500)
+  status      String          @default("OPEN") // OPEN | CLOSED | ARCHIVED (Doc 05 §2)
+  startedAt   DateTime        @default(now())
+  players     Player[]
+  villages    Village[]
+  alliances   Alliance[]
+  events      Event[]
+  messages    WorldMessage[]
+  botSettings Json            @default("{}")
+  bots        BotController[]
+  botCohorts  BotCohort[]
 }
 
 model Player {
-  id              String    @id @default(uuid())
-  user            User      @relation(fields: [userId], references: [id])
-  userId          String
-  world           World     @relation(fields: [worldId], references: [id])
-  worldId         String
-  alliance        Alliance? @relation(fields: [allianceId], references: [id])
-  allianceId      String?
-  name            String
-  points          Int       @default(0)
-  protectionUntil DateTime
+  id                        String            @id @default(uuid())
+  user                      User              @relation(fields: [userId], references: [id])
+  userId                    String
+  world                     World             @relation(fields: [worldId], references: [id])
+  worldId                   String
+  alliance                  Alliance?         @relation(fields: [allianceId], references: [id])
+  allianceId                String?
+  name                      String
+  points                    Int               @default(0)
+  protectionUntil           DateTime
   // Doc 02 §8
-  role                      String    @default("MEMBER") // LEADER | OFFICER | MEMBER
+  role                      String            @default("MEMBER") // LEADER | OFFICER | MEMBER
   allianceJoinCooldownUntil DateTime?
-  shareIncomingAttacks      Boolean   @default(false)
+  shareIncomingAttacks      Boolean           @default(false)
   lastAllianceCreatedAt     DateTime? // rate limit: 1 per 7 days (Doc 02 §10)
   // Doc 03 §7
-  coinsMinted Int @default(0)
-  rimmedCount Int @default(0)
+  coinsMinted               Int               @default(0)
+  rimmedCount               Int               @default(0)
   // Doc 04 §7 tutorial checklist progress (0 = not started, 5 = done)
-  tutorialStep Int @default(0)
-  villages         Village[]
-  reports          Report[]
-  allianceInvites  AllianceInvite[]
-  allianceMessages AllianceMessage[]
+  tutorialStep              Int               @default(0)
+  botController             BotController?
+  villages                  Village[]
+  reports                   Report[]
+  allianceInvites           AllianceInvite[]
+  allianceMessages          AllianceMessage[]
 
   @@unique([userId, worldId])
   @@unique([worldId, name])
@@ -88,6 +93,7 @@ model Village {
   clay               Float    @default(500)
   iron               Float    @default(400)
   resourcesUpdatedAt DateTime @default(now())
+  productionRules    Json?
 
   buildings    Building[]
   buildQueue   BuildQueueItem[]
@@ -110,7 +116,7 @@ model Building {
   village   Village @relation(fields: [villageId], references: [id])
   villageId String
   type      String // enum in shared config
-  level     Int    @default(0)
+  level     Int     @default(0)
 
   @@unique([villageId, type])
 }
@@ -124,20 +130,24 @@ model BuildQueueItem {
   startsAt     DateTime
   completesAt  DateTime
   jobId        String
+  paidCost     Json?
+  ruleSnapshot Json?
 
   @@index([villageId, completesAt])
   @@index([completesAt])
 }
 
 model TrainQueueItem {
-  id          String   @id @default(uuid())
-  village     Village  @relation(fields: [villageId], references: [id])
-  villageId   String
-  unitType    String
-  count       Int
-  startsAt    DateTime @default(now())
-  completesAt DateTime
-  jobId       String
+  id           String   @id @default(uuid())
+  village      Village  @relation(fields: [villageId], references: [id])
+  villageId    String
+  unitType     String
+  count        Int
+  startsAt     DateTime @default(now())
+  completesAt  DateTime
+  jobId        String
+  paidCost     Json?
+  ruleSnapshot Json?
 
   @@index([villageId, completesAt])
   @@index([completesAt])
@@ -151,27 +161,32 @@ model VillageUnit {
   count                Int
   supportFromVillage   Village? @relation("supportOrigin", fields: [supportFromVillageId], references: [id])
   supportFromVillageId String?
+  ownerPlayerId        String?
+  ruleSnapshot         Json?
 
-  @@unique([villageId, unitType, supportFromVillageId])
+  // Multiple support cohorts retain the owner's and rules' identity at launch.
+  // Mutation helpers serialize on the host Village and merge identical cohorts.
+  @@index([villageId, unitType, supportFromVillageId])
   @@index([supportFromVillageId])
 }
 
 model Command {
-  id              String   @id @default(uuid())
+  id              String        @id @default(uuid())
   kind            String // ATTACK | SUPPORT | RETURN | SCOUT
-  originVillage   Village  @relation("origin", fields: [originVillageId], references: [id])
+  originVillage   Village       @relation("origin", fields: [originVillageId], references: [id])
   originVillageId String
-  targetVillage   Village  @relation("target", fields: [targetVillageId], references: [id])
+  targetVillage   Village       @relation("target", fields: [targetVillageId], references: [id])
   targetVillageId String
   // Doc 03 §4 delta: commands returning to a village lost meanwhile are destroyed
   // on arrival — that rule needs the marching army's owner at creation time.
   ownerPlayerId   String?
-  departedAt      DateTime @default(now())
+  ruleSnapshot    Json?
+  departedAt      DateTime      @default(now())
   arrivesAt       DateTime
-  status          String   @default("MARCHING") // MARCHING | RESOLVED | CANCELLED
-  lootWood        Float    @default(0)
-  lootClay        Float    @default(0)
-  lootIron        Float    @default(0)
+  status          String        @default("MARCHING") // MARCHING | RESOLVED | CANCELLED
+  lootWood        Float         @default(0)
+  lootClay        Float         @default(0)
+  lootIron        Float         @default(0)
   jobId           String
   units           CommandUnit[]
 
@@ -204,13 +219,13 @@ model Report {
 }
 
 model Alliance {
-  id          String   @id @default(uuid())
-  world       World    @relation(fields: [worldId], references: [id])
+  id          String            @id @default(uuid())
+  world       World             @relation(fields: [worldId], references: [id])
   worldId     String
   tag         String
   name        String
-  description String   @default("")
-  createdAt   DateTime @default(now())
+  description String            @default("")
+  createdAt   DateTime          @default(now())
   members     Player[]
   invites     AllianceInvite[]
   messages    AllianceMessage[]
@@ -233,14 +248,14 @@ model AllianceInvite {
 }
 
 model AllianceMessage {
-  id         String   @id @default(uuid())
-  alliance   Alliance @relation(fields: [allianceId], references: [id])
+  id         String    @id @default(uuid())
+  alliance   Alliance  @relation(fields: [allianceId], references: [id])
   allianceId String
-  player     Player   @relation(fields: [playerId], references: [id])
+  player     Player    @relation(fields: [playerId], references: [id])
   playerId   String
   body       String
   deletedAt  DateTime?
-  createdAt  DateTime @default(now())
+  createdAt  DateTime  @default(now())
 
   @@index([allianceId, createdAt(sort: Desc)])
 }
@@ -289,6 +304,7 @@ model TradeShipment {
   toVillageId   String
   /// village whose merchants carry this shipment (they must come home)
   homeVillageId String
+  ruleSnapshot  Json?
   merchantCount Int
   wood          Float    @default(0)
   clay          Float    @default(0)
@@ -306,18 +322,18 @@ model TradeShipment {
 // ── Events & competitions ────────────────────────────────────────────────────
 
 model Event {
-  id        String   @id @default(uuid())
-  world     World    @relation(fields: [worldId], references: [id])
+  id        String       @id @default(uuid())
+  world     World        @relation(fields: [worldId], references: [id])
   worldId   String
   type      String // LOOT_RACE | BARB_HUNT | POINTS_SPRINT
   title     String
   startsAt  DateTime
   endsAt    DateTime
-  status    String   @default("SCHEDULED") // SCHEDULED | ACTIVE | FINISHED
-  prizeWood Int      @default(0)
-  prizeClay Int      @default(0)
-  prizeIron Int      @default(0)
-  createdAt DateTime @default(now())
+  status    String       @default("SCHEDULED") // SCHEDULED | ACTIVE | FINISHED
+  prizeWood Int          @default(0)
+  prizeClay Int          @default(0)
+  prizeIron Int          @default(0)
+  createdAt DateTime     @default(now())
   scores    EventScore[]
 
   @@index([worldId, status, endsAt])
@@ -359,4 +375,117 @@ model WorldMessage {
   createdAt DateTime  @default(now())
 
   @@index([worldId, createdAt(sort: Desc)])
+}
+
+// Computer identities retain the ordinary required Player -> User relation.
+model BotController {
+  id                String        @id @default(uuid())
+  playerId          String        @unique
+  player            Player        @relation(fields: [playerId], references: [id])
+  worldId           String
+  world             World         @relation(fields: [worldId], references: [id])
+  status            String        @default("PAUSED")
+  seed              String
+  decisionSequence  Int           @default(0)
+  nextDecisionAt    DateTime      @default(now())
+  wakeRequestedAt   DateTime?
+  leaseToken        String?
+  leaseUntil        DateTime?
+  config            Json          @default("{}")
+  effectiveConfig   Json          @default("{}")
+  configVersion     Int           @default(1)
+  behaviorProfileId String?
+  ruleProfileId     String?
+  cohortId          String?
+  state             Json          @default("{}")
+  failureCount      Int           @default(0)
+  lastError         String?
+  lastDecisionAt    DateTime?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+  actions           BotAction[]
+  campaigns         BotCampaign[]
+
+  @@index([status, nextDecisionAt])
+  @@index([worldId, status, nextDecisionAt])
+  @@index([leaseUntil])
+  @@index([cohortId])
+  @@index([behaviorProfileId])
+  @@index([ruleProfileId])
+}
+
+model BotProfile {
+  id                String   @id @default(uuid())
+  name              String
+  kind              String // BEHAVIOR | RULES
+  version           Int
+  config            Json
+  previousVersionId String?
+  createdBy         String
+  createdAt         DateTime @default(now())
+
+  @@unique([name, kind, version])
+}
+
+model BotCohort {
+  id      String @id @default(uuid())
+  worldId String
+  world   World  @relation(fields: [worldId], references: [id])
+  name    String
+  config  Json   @default("{}")
+
+  @@unique([worldId, name])
+}
+
+model BotAction {
+  id               String        @id @default(uuid())
+  botId            String
+  bot              BotController @relation(fields: [botId], references: [id])
+  decisionSequence Int
+  actionIndex      Int
+  kind             String
+  status           String
+  payload          Json
+  result           Json?
+  reason           String?
+  configVersion    Int
+  createdAt        DateTime      @default(now())
+
+  @@unique([botId, decisionSequence, actionIndex])
+  @@index([botId, createdAt(sort: Desc)])
+  @@index([status, createdAt])
+}
+
+model BotOutbox {
+  id          String    @id @default(uuid())
+  kind        String
+  payload     Json
+  status      String    @default("PENDING")
+  attempts    Int       @default(0)
+  availableAt DateTime  @default(now())
+  completedAt DateTime?
+  lastError   String?
+
+  @@index([status, availableAt])
+  @@index([status, completedAt, id])
+}
+
+model BotCampaign {
+  id              String        @id @default(uuid())
+  botId           String
+  bot             BotController @relation(fields: [botId], references: [id])
+  targetVillageId String
+  state           String
+  commitments     Json          @default("{}")
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@unique([botId, targetVillageId])
+  @@index([botId, state])
+}
+
+model BotGlobalSettings {
+  id        String   @id @default("global")
+  enabled   Boolean  @default(false)
+  updatedAt DateTime @updatedAt
 }

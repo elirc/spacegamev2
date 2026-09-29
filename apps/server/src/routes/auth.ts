@@ -50,7 +50,7 @@ export function authRoutes(app: FastifyInstance) {
       const register = () =>
         gameTx(async (tx) => {
           const user = await tx.user.create({
-            data: { email: body.email.toLowerCase(), passwordHash },
+            data: { email: body.email.toLowerCase(), passwordHash, accountKind: "HUMAN" },
           });
           const player = await tx.player.create({
             data: {
@@ -111,7 +111,7 @@ export function authRoutes(app: FastifyInstance) {
     try {
       const body = parse(loginSchema, req.body);
       const user = await prisma.user.findUnique({ where: { email: body.email.toLowerCase() } });
-      if (!user) {
+      if (!user || user.accountKind !== "HUMAN") {
         await argon2.verify(await dummyHash, body.password).catch(() => undefined);
         return reply.code(401).send({ code: "BAD_CREDENTIALS", message: "Invalid email or password" });
       }
@@ -134,7 +134,7 @@ export function authRoutes(app: FastifyInstance) {
       const body = parse(refreshSchema, req.body);
       const payload = verifyRefreshToken(body.refreshToken);
       const user = await prisma.user.findUnique({ where: { id: payload.sub } });
-      if (!user || user.bannedAt) {
+      if (!user || user.accountKind !== "HUMAN" || user.bannedAt) {
         return reply.code(401).send({ code: "UNAUTHORIZED", message: "Invalid refresh token" });
       }
       return reply.send(tokenPair(user.id, user.role));

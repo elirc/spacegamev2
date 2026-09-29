@@ -1,0 +1,88 @@
+{
+  "scenario": "one-sweep-standard-assets",
+  "dispatch": "default-scheduler-bullmq",
+  "count": 500,
+  "worldCount": 1,
+  "villagesPerBot": 3,
+  "development": 1,
+  "concurrency": 2,
+  "seedMs": 740.461,
+  "durationMs": 65991.92069999999,
+  "observationCoverage": {
+    "expectedVillagesPerDecision": 3,
+    "verifiedDecisions": 500
+  },
+  "decisionsPerSecond": 7.576685065328006,
+  "decisionMs": {
+    "samples": 500,
+    "p50": 143,
+    "p95": 213,
+    "p99": 241
+  },
+  "dueLagMs": {
+    "samples": 500,
+    "p50": 31159,
+    "p95": 59442,
+    "max": 62445
+  },
+  "humanGetMeMs": {
+    "coldFirst": 42.91520000000014,
+    "warmupExcluded": 5,
+    "baselineSamples": 100,
+    "baselineP95": 14.225099999999884,
+    "concurrentP95": 24.420200000000477,
+    "samples": 1454
+  },
+  "manualClaims": {
+    "batchLimit": 32,
+    "calls": 0,
+    "totalMs": 0,
+    "p95Ms": 0
+  },
+  "eventLoopMs": {
+    "p95": 29.884415,
+    "max": 35.618815
+  },
+  "processMemory": {
+    "rss": 362242048,
+    "heapTotal": 200577024,
+    "heapUsed": 64890616,
+    "external": 5262886,
+    "arrayBuffers": 1852541
+  },
+  "processCpuMs": {
+    "user": 23031,
+    "system": 15141
+  },
+  "actions": [
+    {
+      "_count": 500,
+      "status": "SUCCEEDED"
+    }
+  ],
+  "queues": {
+    "active": 0,
+    "completed": 0,
+    "delayed": 500,
+    "failed": 0,
+    "paused": 0,
+    "prioritized": 0,
+    "waiting": 0,
+    "waiting-children": 0
+  },
+  "botQueues": {
+    "active": 0,
+    "completed": 500,
+    "delayed": 0,
+    "failed": 0,
+    "paused": 0,
+    "prioritized": 0,
+    "waiting": 0,
+    "waiting-children": 0
+  },
+  "adminWorldConfig": null,
+  "measuredAt": "2026-09-29T16:11:09.106Z",
+  "platform": "win32/x64",
+  "node": "v24.21.0",
+  "limitations": "Synthetic standard-asset multi-village fixture; single sweep in disposable local Docker; HTTP inject; real default scheduler and BullMQ decision workers; timings use durable BullMQ job timestamps (default scheduler admits 8/world/second); no game completion workers, sustained capacity, external network, DB CPU or lock-wait claim. Admin timing, when enabled, occurs after sweep. Percentiles use nearest rank; 5 warmup HTTP requests excluded."
+}

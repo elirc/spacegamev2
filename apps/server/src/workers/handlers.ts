@@ -1,5 +1,6 @@
 import {
   UNITS,
+  allocateStackLosses,
   computeLoot,
   resolveBattle,
   slowestSpeed,
@@ -7,12 +8,11 @@ import {
   travelTimeMs,
   type UnitCounts,
   type UnitType,
+  type BuildingType,
 } from "@warband/shared";
-import { gameTx, prisma } from "../lib/prisma";
-import { removeGameJob, scheduleGameJobs, type GameJobName } from "../lib/queues";
-import { emitToAlliance, emitToPlayer } from "../lib/socket";
-import { pushToPlayer } from "../lib/push";
-import { now } from "../lib/time";
+import { gameTx, prisma, type Tx } from "../lib/prisma";
+import { type GameJobName } from "../lib/queues";
+import { atGameTime, now } from "../lib/time";
 import { depositResources, settleResources } from "../services/economy";
 import { recomputePoints } from "../services/construction";
 import { addUnits } from "../services/training";
@@ -20,27 +20,34 @@ import { createCommand, expelAllSupport } from "../services/commands";
 import { decideCapture, rollLoyaltyHit } from "../services/conquest";
 import { createReport } from "../services/reports";
 import { spawnPlayerVillage } from "../services/worldgen";
-import { recordEventProgress } from "../services/events";
+import { completeEventEnd, completeEventStart, handleEventEnd, handleEventStart, recordEventProgress } from "../services/events";
+import { rulesForPlayer, storedRules } from "../services/rules";
+import { enqueueOutbox, processBotOutbox } from "../services/outbox";
+import { nextPendingTimer, type PendingTimer } from "../services/pending-timers";
 
 /** Side effects that must run only after the transaction commits. */
 interface Effects {
+  outboxIds: string[];
   jobs: Array<{ name: GameJobName; entityId: string; delayMs: number }>;
   removeJobs: string[];
   emits: Array<{ playerId?: string; allianceId?: string; event: string; payload: unknown }>;
   pushes: Array<{ playerId: string; title: string; body: string; data?: Record<string, unknown> }>;
 }
 
-const newEffects = (): Effects => ({ jobs: [], removeJobs: [], emits: [], pushes: [] });
+const newEffects = (): Effects => ({ outboxIds: [], jobs: [], removeJobs: [], emits: [], pushes: [] });
+
+async function persistEffects(tx: Tx, fx: Effects) {
+  for (const jobId of fx.removeJobs) fx.outboxIds.push((await enqueueOutbox(tx, "REMOVE_JOB", { jobId })).id);
+  for (const job of fx.jobs) fx.outboxIds.push((await enqueueOutbox(tx, "SCHEDULE_JOB", {
+    name: job.name, entityId: job.entityId, dueAt: new Date(Date.now() + Math.max(0, job.delayMs)).toISOString(),
+  })).id);
+  for (const event of fx.emits) fx.outboxIds.push((await enqueueOutbox(tx, "SOCKET_EVENT", event)).id);
+  for (const push of fx.pushes) fx.outboxIds.push((await enqueueOutbox(tx, "PUSH_NOTIFICATION", push)).id);
+}
 
 async function applyEffects(fx: Effects) {
-  // Redis round trips are the worker's per-job floor under a wave — batch them.
-  if (fx.removeJobs.length > 0) await Promise.all(fx.removeJobs.map(removeGameJob));
-  await scheduleGameJobs(fx.jobs);
-  for (const e of fx.emits) {
-    if (e.playerId) emitToPlayer(e.playerId, e.event, e.payload);
-    if (e.allianceId) emitToAlliance(e.allianceId, e.event, e.payload);
-  }
-  for (const p of fx.pushes) void pushToPlayer(p.playerId, p.title, p.body, p.data);
+  if (fx.outboxIds.length) await processBotOutbox(fx.outboxIds.length, fx.outboxIds)
+    .catch(error => console.error("Committed worker effects await outbox retry", error));
 }
 
 const unitsToCounts = (rows: Array<{ unitType: string; count: number }>): UnitCounts => {
@@ -56,38 +63,38 @@ const sumCounts = (counts: UnitCounts) =>
 
 // ── build.complete ───────────────────────────────────────────────────────────
 
-export async function handleBuildComplete(itemId: string) {
-  const fx = newEffects();
+async function completeBuild(itemId: string) {
+  let fx = newEffects();
   const done = await gameTx(async (tx) => {
+    fx = newEffects(); // a transaction retry discards effects from the failed attempt
     const item = await tx.buildQueueItem.findUnique({ where: { id: itemId } });
     if (!item) return null; // already handled — idempotent (Doc 01 §10.2)
-    if (item.completesAt.getTime() > Date.now() + 1500) return null; // rescheduled/cancelled
-
-    // atomic claim: the reconcile sweep runs these handlers concurrently with
-    // the worker — deleteMany returns 0 for the loser instead of throwing
-    const claimed = await tx.buildQueueItem.deleteMany({ where: { id: itemId } });
-    if (claimed.count === 0) return null;
+    if (item.completesAt.getTime() > now().getTime()) return null; // rescheduled/cancelled
     const village = await settleResources(item.villageId, tx);
-    await tx.building.upsert({
-      where: { villageId_type: { villageId: item.villageId, type: item.buildingType } },
-      create: { villageId: item.villageId, type: item.buildingType, level: item.targetLevel },
-      update: { level: item.targetLevel },
-    });
-    await recomputePoints(item.villageId, tx);
+    const fresh = await tx.buildQueueItem.findUnique({ where: { id: itemId } });
+    if (!fresh || fresh.completesAt.getTime() > now().getTime()) return null;
 
-    if (village.playerId) {
-      fx.emits.push({
-        playerId: village.playerId,
-        event: "build:completed",
-        payload: { villageId: item.villageId, type: item.buildingType, level: item.targetLevel },
+    // A later job may win the worker race after downtime. Complete predecessors
+    // under the same village lock so an older level cannot later downgrade it.
+    const due = [fresh];
+    for (const queued of due) {
+      const claimed = await tx.buildQueueItem.deleteMany({ where: { id: queued.id, completesAt: { lte: now() } } });
+      if (claimed.count === 0) continue;
+      const level = Math.max(village.buildings[queued.buildingType as BuildingType] ?? 0, queued.targetLevel);
+      await tx.building.upsert({
+        where: { villageId_type: { villageId: village.id, type: queued.buildingType } },
+        create: { villageId: village.id, type: queued.buildingType, level }, update: { level },
       });
-      fx.pushes.push({
-        playerId: village.playerId,
-        title: "Construction complete",
-        body: `${item.buildingType} is now level ${item.targetLevel} in ${village.name}`,
-        data: { screen: "village", villageId: item.villageId },
-      });
+      village.buildings[queued.buildingType as BuildingType] = level;
+      if (village.playerId) {
+        fx.emits.push({ playerId: village.playerId, event: "build:completed", payload: { villageId: village.id, type: queued.buildingType, level } });
+        fx.pushes.push({ playerId: village.playerId, title: "Construction complete",
+          body: `${queued.buildingType} is now level ${level} in ${village.name}`, data: { screen: "village", villageId: village.id } });
+      }
     }
+    await recomputePoints(item.villageId, tx);
+    if (village.playerId) await enqueueOutbox(tx, "BOT_WAKE", { playerId: village.playerId, reason: "build-complete" });
+    await persistEffects(tx, fx);
     return item;
   });
   if (done) await applyEffects(fx);
@@ -95,19 +102,23 @@ export async function handleBuildComplete(itemId: string) {
 
 // ── train.complete ───────────────────────────────────────────────────────────
 
-export async function handleTrainComplete(itemId: string) {
-  const fx = newEffects();
+async function completeTrain(itemId: string) {
+  let fx = newEffects();
   const done = await gameTx(async (tx) => {
+    fx = newEffects(); // a transaction retry discards effects from the failed attempt
     const item = await tx.trainQueueItem.findUnique({ where: { id: itemId } });
     if (!item) return null;
-    if (item.completesAt.getTime() > Date.now() + 1500) return null;
+    if (item.completesAt.getTime() > now().getTime()) return null;
+    const village = await settleResources(item.villageId, tx);
+    const fresh = await tx.trainQueueItem.findUnique({ where: { id: itemId } });
+    if (!fresh || fresh.completesAt.getTime() > now().getTime()) return null;
 
     const claimed = await tx.trainQueueItem.deleteMany({ where: { id: itemId } });
     if (claimed.count === 0) return null;
-    const village = await settleResources(item.villageId, tx);
     await addUnits(item.villageId, item.unitType, item.count, null, tx);
 
     if (village.playerId) {
+      await enqueueOutbox(tx, "BOT_WAKE", { playerId: village.playerId, reason: "train-complete" });
       fx.emits.push({
         playerId: village.playerId,
         event: "train:completed",
@@ -120,6 +131,7 @@ export async function handleTrainComplete(itemId: string) {
         data: { screen: "village", villageId: item.villageId },
       });
     }
+    await persistEffects(tx, fx);
     return item;
   });
   if (done) await applyEffects(fx);
@@ -144,7 +156,7 @@ export async function handleCommandArrive(commandId: string) {
     where: { id: commandId },
     select: { targetVillageId: true, arrivesAt: true, status: true },
   });
-  if (!command || command.status !== "MARCHING") return;
+  if (!command || command.status !== "MARCHING" || command.arrivesAt.getTime() > Date.now()) return;
   await resolveDueAtVillage(command.targetVillageId, command.arrivesAt);
 }
 
@@ -153,32 +165,62 @@ export async function handleCommandReturn(commandId: string) {
     where: { id: commandId },
     select: { targetVillageId: true, arrivesAt: true, status: true },
   });
-  if (!command || command.status !== "MARCHING") return;
+  if (!command || command.status !== "MARCHING" || command.arrivesAt.getTime() > Date.now()) return;
   await resolveDueAtVillage(command.targetVillageId, command.arrivesAt);
 }
 
 async function resolveDueAtVillage(villageId: string, upTo: Date) {
-  const due = await prisma.command.findMany({
-    where: {
-      targetVillageId: villageId,
-      status: "MARCHING",
-      arrivesAt: { lte: upTo },
-    },
-    orderBy: [{ arrivesAt: "asc" }, { departedAt: "asc" }, { id: "asc" }],
-    select: { id: true, kind: true },
-  });
-  for (const cmd of due) {
-    if (cmd.kind === "RETURN") await resolveReturn(cmd.id);
-    else await resolveArrival(cmd.id);
+  const cutoff = new Date(Math.min(upTo.getTime(), Date.now()));
+  for (;;) {
+    const timer = await nextPendingTimer(cutoff, villageId);
+    if (!timer) return;
+    if (timer.name === "event.start") await handleEventStart(timer.id);
+    else if (timer.name === "event.end") await handleEventEnd(timer.id);
+    else await resolveCommittedTimer(timer);
   }
 }
 
+export async function handleBuildComplete(itemId: string) {
+  const item = await prisma.buildQueueItem.findUnique({ where: { id: itemId } });
+  if (!item || item.completesAt.getTime() > Date.now()) return;
+  await resolveDueAtVillage(item.villageId, item.completesAt);
+}
+
+export async function handleTrainComplete(itemId: string) {
+  const item = await prisma.trainQueueItem.findUnique({ where: { id: itemId } });
+  if (!item || item.completesAt.getTime() > Date.now()) return;
+  await resolveDueAtVillage(item.villageId, item.completesAt);
+}
+
+export async function handleTradeArrive(shipmentId: string) {
+  const item = await prisma.tradeShipment.findUnique({ where: { id: shipmentId } });
+  if (!item || item.status !== "MARCHING" || item.arrivesAt.getTime() > Date.now()) return;
+  await resolveDueAtVillage(item.toVillageId, item.arrivesAt);
+}
+
+/** Internal dispatch uses persisted time; wall-clock eligibility stays separate. */
+export async function resolveCommittedTimer(timer: PendingTimer) {
+  return atGameTime(timer.at, async () => {
+    switch (timer.name) {
+      case "build.complete": return completeBuild(timer.id);
+      case "train.complete": return completeTrain(timer.id);
+      case "command.arrive": return resolveArrival(timer.id);
+      case "command.return": return resolveReturn(timer.id);
+      case "trade.arrive": return arriveTrade(timer.id);
+      case "trade.return": return handleTradeReturn(timer.id);
+      case "event.start": return completeEventStart(timer.id);
+      case "event.end": return completeEventEnd(timer.id);
+    }
+  });
+}
+
 async function resolveArrival(commandId: string) {
-  const fx = newEffects();
+  let fx = newEffects();
   const resolved = await gameTx(async (tx) => {
+    fx = newEffects(); // a transaction retry discards effects from the failed attempt
     // atomic claim — the idempotency gate
     const claimed = await tx.command.updateMany({
-      where: { id: commandId, status: "MARCHING" },
+      where: { id: commandId, status: "MARCHING", kind: { not: "RETURN" }, arrivesAt: { lte: now() } },
       data: { status: "RESOLVED" },
     });
     if (claimed.count === 0) return false;
@@ -193,10 +235,13 @@ async function resolveArrival(commandId: string) {
     const target = await settleResources(command.targetVillageId, tx);
     const attackerUnits = unitsToCounts(command.units);
     const attackerPlayerId = command.ownerPlayerId;
+    if (attackerPlayerId) await enqueueOutbox(tx, "BOT_WAKE", { playerId: attackerPlayerId, reason: "command-arrival" });
+    if (target.playerId) await enqueueOutbox(tx, "BOT_WAKE", { playerId: target.playerId, reason: "command-arrival" });
+    const attackRules = storedRules(command.ruleSnapshot) ?? await rulesForPlayer(attackerPlayerId, tx);
     const targetPlayer = target.playerId
       ? await tx.player.findUnique({
           where: { id: target.playerId },
-          select: { id: true, name: true, allianceId: true, shareIncomingAttacks: true },
+          select: { id: true, name: true, allianceId: true, shareIncomingAttacks: true, user: { select: { accountKind: true } } },
         })
       : null;
     const attackerPlayer = attackerPlayerId
@@ -252,16 +297,18 @@ async function resolveArrival(commandId: string) {
           { x: target.x, y: target.y },
           { x: originSummary.x, y: originSummary.y },
           slowestSpeed(attackerUnits),
-          target.worldSpeed,
+          target.worldSpeed * attackRules.armyMovement,
         ),
+        ruleSnapshot: attackRules,
       });
       fx.jobs.push({ name: "command.return", entityId: ret.command.id, delayMs: ret.delayMs });
+      await persistEffects(tx, fx);
       return true;
     }
 
     if (command.kind === "SUPPORT") {
       for (const [unitType, count] of Object.entries(attackerUnits)) {
-        await addUnits(target.id, unitType, count ?? 0, command.originVillageId, tx);
+        await addUnits(target.id, unitType, count ?? 0, command.originVillageId, tx, { ownerPlayerId: attackerPlayerId, rules: attackRules });
       }
       if (attackerPlayerId) {
         const report = await createReport(attackerPlayerId, "SUPPORT", {
@@ -282,6 +329,7 @@ async function resolveArrival(commandId: string) {
         }, tx);
         fx.emits.push({ playerId: targetPlayer.id, event: "report:new", payload: { reportId: report.id, type: "SUPPORT" } });
       }
+      await persistEffects(tx, fx);
       return true;
     }
 
@@ -293,21 +341,24 @@ async function resolveArrival(commandId: string) {
     const defenderUnits = unitsToCounts(defenderStacks);
     const wallLevel = target.buildings.WALL;
     const luck = (Math.random() * 2 - 1) * 0.15;
-    const battle = resolveBattle(attackerUnits, defenderUnits, wallLevel, luck);
+    const defenderRules = await Promise.all(defenderStacks.map(async stack => {
+      if (!stack.supportFromVillageId) return target.rules;
+      return storedRules(stack.ruleSnapshot) ?? await rulesForPlayer(stack.ownerPlayerId ?? stack.supportFromVillage?.playerId ?? null, tx);
+    }));
+    const battle = resolveBattle(attackerUnits, defenderUnits, wallLevel, luck, {
+      attack: attackRules.combatAttack,
+      defenderStacks: defenderStacks.map((stack, index) => ({ units: { [stack.unitType]: stack.count }, defense: defenderRules[index].combatDefense })),
+    });
 
     // apply defender losses per stack (same fraction across all stacks/types)
-    const defLossFraction = battle.attackerWon
-      ? 1
-      : battle.defPower > 0
-        ? Math.pow(battle.ratio, 1.5)
-        : 0;
+    const allocatedLosses = allocateStackLosses(defenderStacks, battle.defenderLosses);
     const supportLossByPlayer = new Map<string, UnitCounts>();
     for (const stack of defenderStacks) {
-      const lost = Math.max(0, Math.round(stack.count * defLossFraction));
+      const lost = allocatedLosses[stack.id] ?? 0;
       if (lost <= 0) continue;
       if (lost >= stack.count) await tx.villageUnit.delete({ where: { id: stack.id } });
       else await tx.villageUnit.update({ where: { id: stack.id }, data: { count: stack.count - lost } });
-      const supporterId = stack.supportFromVillage?.playerId;
+      const supporterId = stack.ownerPlayerId ?? stack.supportFromVillage?.playerId;
       if (supporterId && supporterId !== target.playerId) {
         const cur = supportLossByPlayer.get(supporterId) ?? {};
         cur[stack.unitType as UnitType] = (cur[stack.unitType as UnitType] ?? 0) + lost;
@@ -384,6 +435,11 @@ async function resolveArrival(commandId: string) {
 
       await tx.village.update({ where: { id: target.id }, data: { playerId: attackerPlayerId } });
       await recomputePoints(target.id, tx);
+      if (targetPlayer) {
+        await tx.$queryRaw`SELECT id FROM "Player" WHERE id = ${targetPlayer.id} FOR UPDATE`;
+        const points = await tx.village.aggregate({ where: { playerId: targetPlayer.id }, _sum: { points: true } });
+        await tx.player.update({ where: { id: targetPlayer.id }, data: { points: points._sum.points ?? 0 } });
+      }
       capturedByName = attackerPlayer?.name ?? "Unknown";
 
       if (targetPlayer) {
@@ -406,7 +462,10 @@ async function resolveArrival(commandId: string) {
           fx.emits.push({ allianceId: targetPlayer.allianceId, event: "alliance:village-lost", payload: { village: targetSummary, by: capturedByName } });
         }
         // rimming (Doc 03 §4.4): last village lost → respawn on the world edge
-        if (remaining === 0) {
+        const worldSettings = (await tx.world.findUniqueOrThrow({ where: { id: target.worldId }, select: { botSettings: true } })).botSettings as Record<string, unknown>;
+        if (remaining === 0 && targetPlayer.user.accountKind === "COMPUTER" && worldSettings.defeatPolicy !== "respawn") {
+          await enqueueOutbox(tx, "BOT_DEFEATED", { playerId: targetPlayer.id });
+        } else if (remaining === 0) {
           const respawn = await spawnPlayerVillage(tx, {
             worldId: target.worldId,
             playerId: targetPlayer.id,
@@ -426,7 +485,7 @@ async function resolveArrival(commandId: string) {
           // 24h protection for rimmed players (Doc 03 §4)
           await tx.player.update({
             where: { id: targetPlayer.id },
-            data: { protectionUntil: new Date(Date.now() + 24 * 3_600_000) },
+            data: { protectionUntil: new Date(now().getTime() + 24 * 3_600_000) },
           });
           fx.emits.push({ playerId: targetPlayer.id, event: "report:new", payload: { reportId: rimReport.id, type: "SYSTEM" } });
         }
@@ -448,9 +507,10 @@ async function resolveArrival(commandId: string) {
           { x: target.x, y: target.y },
           { x: originSummary.x, y: originSummary.y },
           slowestSpeed(survivors),
-          target.worldSpeed,
+          target.worldSpeed * attackRules.armyMovement,
         ),
         loot,
+        ruleSnapshot: attackRules,
       });
       fx.jobs.push({ name: "command.return", entityId: ret.command.id, delayMs: ret.delayMs });
     }
@@ -520,6 +580,7 @@ async function resolveArrival(commandId: string) {
       }, tx);
       fx.emits.push({ playerId: supporterId, event: "report:new", payload: { reportId: report.id, type: "SUPPORT" } });
     }
+    await persistEffects(tx, fx);
     return true;
   });
   if (resolved) await applyEffects(fx);
@@ -527,11 +588,12 @@ async function resolveArrival(commandId: string) {
 
 // ── trade.arrive / trade.return ──────────────────────────────────────────────
 
-export async function handleTradeArrive(shipmentId: string) {
-  const fx = newEffects();
+async function arriveTrade(shipmentId: string) {
+  let fx = newEffects();
   const resolved = await gameTx(async (tx) => {
+    fx = newEffects(); // a transaction retry discards effects from the failed attempt
     const claimed = await tx.tradeShipment.updateMany({
-      where: { id: shipmentId, status: "MARCHING" },
+      where: { id: shipmentId, status: "MARCHING", arrivesAt: { lte: now() } },
       data: { status: "RETURNING" },
     });
     if (claimed.count === 0) return false;
@@ -551,12 +613,12 @@ export async function handleTradeArrive(shipmentId: string) {
 
     // merchants walk home — same distance, same duration as the way out
     const legMs = Math.max(1000, shipment.arrivesAt.getTime() - shipment.departedAt.getTime());
-    const returnsAt = new Date(Date.now() + legMs);
+    const returnsAt = new Date(shipment.arrivesAt.getTime() + legMs);
     await tx.tradeShipment.update({
       where: { id: shipmentId },
       data: { arrivesAt: returnsAt },
     });
-    fx.jobs.push({ name: "trade.return", entityId: shipmentId, delayMs: legMs });
+    fx.jobs.push({ name: "trade.return", entityId: shipmentId, delayMs: returnsAt.getTime() - Date.now() });
 
     if (shipment.toVillage.playerId) {
       const report = await createReport(shipment.toVillage.playerId, "TRADE", {
@@ -571,6 +633,7 @@ export async function handleTradeArrive(shipmentId: string) {
       fx.emits.push({ playerId: shipment.toVillage.playerId, event: "report:new", payload: { reportId: report.id, type: "TRADE" } });
       fx.emits.push({ playerId: shipment.toVillage.playerId, event: "resources:sync", payload: { villageId: shipment.toVillageId } });
     }
+    await persistEffects(tx, fx);
     return true;
   });
   if (resolved) await applyEffects(fx);
@@ -579,7 +642,7 @@ export async function handleTradeArrive(shipmentId: string) {
 export async function handleTradeReturn(shipmentId: string) {
   await gameTx(async (tx) => {
     await tx.tradeShipment.updateMany({
-      where: { id: shipmentId, status: "RETURNING" },
+      where: { id: shipmentId, status: "RETURNING", arrivesAt: { lte: now() } },
       data: { status: "DONE" },
     });
   });
@@ -588,10 +651,11 @@ export async function handleTradeReturn(shipmentId: string) {
 // ── command.return ───────────────────────────────────────────────────────────
 
 async function resolveReturn(commandId: string) {
-  const fx = newEffects();
+  let fx = newEffects();
   const resolved = await gameTx(async (tx) => {
+    fx = newEffects(); // a transaction retry discards effects from the failed attempt
     const claimed = await tx.command.updateMany({
-      where: { id: commandId, status: "MARCHING", kind: "RETURN" },
+      where: { id: commandId, status: "MARCHING", kind: "RETURN", arrivesAt: { lte: now() } },
       data: { status: "RESOLVED" },
     });
     if (claimed.count === 0) return false;
@@ -601,6 +665,7 @@ async function resolveReturn(commandId: string) {
       include: { units: true },
     });
     const home = await settleResources(command.targetVillageId, tx);
+    if (home.playerId) await enqueueOutbox(tx, "BOT_WAKE", { playerId: home.playerId, reason: "command-return" });
 
     // Doc 03 §4: commands returning to a village lost meanwhile are destroyed
     if (home.playerId !== command.ownerPlayerId) {
@@ -612,6 +677,7 @@ async function resolveReturn(commandId: string) {
         }, tx);
         fx.emits.push({ playerId: command.ownerPlayerId, event: "report:new", payload: { reportId: report.id, type: "SYSTEM" } });
       }
+      await persistEffects(tx, fx);
       return true;
     }
 
@@ -633,6 +699,7 @@ async function resolveReturn(commandId: string) {
         payload: { villageId: home.id },
       });
     }
+    await persistEffects(tx, fx);
     return true;
   });
   if (resolved) await applyEffects(fx);

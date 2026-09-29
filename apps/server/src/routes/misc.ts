@@ -13,6 +13,8 @@ import { isProtected } from "../services/worldgen";
 import { TUTORIAL_STEPS } from "../services/tutorial";
 import { GameError } from "../services/economy";
 import { parse, sendError } from "./helpers";
+import { z } from "zod";
+import { jsonValue, parseWorldBotSettings } from "../bots/config";
 
 export function miscRoutes(app: FastifyInstance) {
   app.addHook("preHandler", authenticate);
@@ -23,8 +25,9 @@ export function miscRoutes(app: FastifyInstance) {
       const player = await prisma.player.findUniqueOrThrow({
         where: { id: req.playerId },
         include: {
+          user: { select: { accountKind: true } },
           alliance: { select: { id: true, tag: true, name: true } },
-          world: { select: { id: true, name: true, speed: true, size: true } },
+          world: { select: { id: true, name: true, speed: true, size: true, botSettings: true } },
           villages: { select: { id: true, name: true, x: true, y: true, points: true } },
         },
       });
@@ -32,10 +35,12 @@ export function miscRoutes(app: FastifyInstance) {
       return reply.send({
         id: player.id,
         name: player.name,
+        isBot: player.user.accountKind === "COMPUTER",
         points: player.points,
         role: player.role,
         alliance: player.alliance,
-        world: player.world,
+        world: { id: player.world.id, name: player.world.name, speed: player.world.speed, size: player.world.size },
+        botEngagementOptIn: parseWorldBotSettings(player.world.botSettings).humanOptInPlayerIds.includes(player.id),
         villages: player.villages,
         coinsMinted: player.coinsMinted,
         livingNobles,
@@ -66,6 +71,23 @@ export function miscRoutes(app: FastifyInstance) {
     }
   });
 
+  app.patch("/me/bot-engagement", async (req, reply) => {
+    try {
+      const body = parse(z.object({ optIn: z.boolean() }).strict(), req.body);
+      await gameTx(async tx => {
+        await tx.$queryRaw`SELECT id FROM "World" WHERE id = ${req.worldId} FOR UPDATE`;
+        const world = await tx.world.findUniqueOrThrow({ where: { id: req.worldId }, select: { botSettings: true } });
+        const settings = parseWorldBotSettings(world.botSettings);
+        const ids = new Set(settings.humanOptInPlayerIds);
+        if (body.optIn) ids.add(req.playerId); else ids.delete(req.playerId);
+        if (ids.size > 10000) throw new GameError("LIMIT", "World participation limit reached");
+        settings.humanOptInPlayerIds = [...ids];
+        await tx.world.update({ where: { id: req.worldId }, data: { botSettings: jsonValue(settings) } });
+      });
+      return reply.send({ optIn: body.optIn });
+    } catch (error) { return sendError(reply, error); }
+  });
+
   // Map chunk (Doc 01 §7.1): villages in viewport
   app.get("/map", async (req, reply) => {
     try {
@@ -83,7 +105,7 @@ export function miscRoutes(app: FastifyInstance) {
         select: {
           id: true, name: true, x: true, y: true, points: true, playerId: true,
           player: {
-            select: { id: true, name: true, allianceId: true, alliance: { select: { tag: true } } },
+            select: { id: true, name: true, allianceId: true, user: { select: { accountKind: true } }, alliance: { select: { tag: true } } },
           },
         },
       });
@@ -96,6 +118,7 @@ export function miscRoutes(app: FastifyInstance) {
           points: v.points,
           ownerId: v.player?.id ?? null,
           ownerName: v.player?.name ?? null,
+          isBot: v.player?.user.accountKind === "COMPUTER",
           allianceTag: v.player?.alliance?.tag ?? null,
           relation: v.playerId === null
             ? "barbarian"
@@ -174,6 +197,7 @@ export function miscRoutes(app: FastifyInstance) {
           take: query.limit + 1,
           select: {
             id: true, name: true, points: true, rimmedCount: true,
+            user: { select: { accountKind: true } },
             alliance: { select: { tag: true } },
             _count: { select: { villages: true } },
           },
@@ -185,6 +209,7 @@ export function miscRoutes(app: FastifyInstance) {
             rank: offset + i + 1,
             id: p.id,
             name: p.name,
+            isBot: p.user.accountKind === "COMPUTER",
             points: p.points,
             allianceTag: p.alliance?.tag ?? null,
             villages: p._count.villages,
