@@ -127,22 +127,34 @@ export async function sendResources(
   }
   if (!target.playerId) throw new GameError("BAD_TARGET", "Barbarians don't accept deliveries");
 
-  // Anti-pushing (closes the anticheat doc's top HOLE): direct sends to
+  // Anti-pushing (closes the anticheat doc's top HOLE): NET transfers to
   // ANOTHER player are capped per rolling 24h across both players' villages.
-  // Your own villages are exempt (internal logistics is core play) and offer
-  // legs are exempt (the 3:1 ratio already compensates those).
+  // Your own villages are exempt (internal logistics is core play). Direct
+  // sends count in full; accepted offers count their net imbalance — BOTH
+  // channels draw on the SAME budget in BOTH check sites, otherwise a pair
+  // could push 100k via sends plus another 100k of lopsided offers.
   if (target.playerId !== params.playerId) {
-    const recent = await tx.tradeShipment.aggregate({
-      where: {
-        kind: "SEND",
-        fromVillage: { playerId: params.playerId },
-        toVillage: { playerId: target.playerId },
-        departedAt: { gt: new Date(Date.now() - 86_400_000) },
-      },
-      _sum: { wood: true, clay: true, iron: true },
+    // The aggregate below is only guarded by the ORIGIN village's row lock, so
+    // two sends from two different villages of the same player would serialize
+    // on different locks and could both pass at 90k/100k. Lock the sender's
+    // player row (after the village lock — the codebase's canonical order) so
+    // the cap check-and-insert is atomic per player.
+    await tx.$queryRaw`SELECT "id" FROM "Player" WHERE "id" = ${params.playerId} FOR UPDATE`;
+    const since = new Date(Date.now() - 86_400_000);
+    const pairWhere = (kind: string, from: string, to: string | null) => ({
+      kind,
+      fromVillage: { playerId: from },
+      toVillage: { playerId: to },
+      departedAt: { gt: since },
     });
-    const sentToday =
-      (recent._sum.wood ?? 0) + (recent._sum.clay ?? 0) + (recent._sum.iron ?? 0);
+    const sum = (agg: { _sum: { wood: number | null; clay: number | null; iron: number | null } }) =>
+      (agg._sum.wood ?? 0) + (agg._sum.clay ?? 0) + (agg._sum.iron ?? 0);
+    const [sends, offersOut, offersBack] = await Promise.all([
+      tx.tradeShipment.aggregate({ where: pairWhere("SEND", params.playerId, target.playerId), _sum: { wood: true, clay: true, iron: true } }),
+      tx.tradeShipment.aggregate({ where: pairWhere("OFFER", params.playerId, target.playerId), _sum: { wood: true, clay: true, iron: true } }),
+      tx.tradeShipment.aggregate({ where: pairWhere("OFFER", target.playerId, params.playerId), _sum: { wood: true, clay: true, iron: true } }),
+    ]);
+    const sentToday = sum(sends) + Math.max(0, sum(offersOut) - sum(offersBack));
     if (sentToday + total > DIRECT_SEND_DAILY_CAP) {
       throw new GameError(
         "PUSHING_CAP",
@@ -290,6 +302,48 @@ export async function acceptOffer(
   if (neededAcceptor > freeAcceptor) {
     throw new GameError("NO_MERCHANTS", `Needs ${neededAcceptor} merchants, ${freeAcceptor} available`);
   }
+
+  // Anti-pushing, offer edition: lopsided offers were an uncapped transfer
+  // channel (post 3000-for-1000 all day → accomplice snipes each one → 2000
+  // net per round-trip, no ceiling — recreating the hole the SEND cap
+  // closed). Count only the NET imbalance between the two players against the
+  // same 24h cap: balanced trades contribute ~0, so the real market is
+  // unaffected; own-villages remain exempt like direct sends.
+  {
+    const offerTotalForCap = offer.offerWood + offer.offerClay + offer.offerIron;
+    const askTotalForCap = offer.askWood + offer.askClay + offer.askIron;
+    const net = offerTotalForCap - askTotalForCap; // >0: flows offerer → acceptor
+    const offererPlayerId = offerer.playerId;
+    if (net !== 0 && offererPlayerId && offererPlayerId !== params.playerId) {
+      const fromPlayerId = net > 0 ? offererPlayerId : params.playerId;
+      const toPlayerId = net > 0 ? params.playerId : offererPlayerId;
+      // serialize with sendResources' cap check (same player-row lock, same
+      // village → player lock order)
+      await tx.$queryRaw`SELECT "id" FROM "Player" WHERE "id" = ${fromPlayerId} FOR UPDATE`;
+      const since = new Date(Date.now() - 86_400_000);
+      const pairWhere = (kind: string, from: string, to: string) => ({
+        kind,
+        fromVillage: { playerId: from },
+        toVillage: { playerId: to },
+        departedAt: { gt: since },
+      });
+      const sum = (agg: { _sum: { wood: number | null; clay: number | null; iron: number | null } }) =>
+        (agg._sum.wood ?? 0) + (agg._sum.clay ?? 0) + (agg._sum.iron ?? 0);
+      const [sends, offersOut, offersBack] = await Promise.all([
+        tx.tradeShipment.aggregate({ where: pairWhere("SEND", fromPlayerId, toPlayerId), _sum: { wood: true, clay: true, iron: true } }),
+        tx.tradeShipment.aggregate({ where: pairWhere("OFFER", fromPlayerId, toPlayerId), _sum: { wood: true, clay: true, iron: true } }),
+        tx.tradeShipment.aggregate({ where: pairWhere("OFFER", toPlayerId, fromPlayerId), _sum: { wood: true, clay: true, iron: true } }),
+      ]);
+      const pushedToday = sum(sends) + Math.max(0, sum(offersOut) - sum(offersBack));
+      if (pushedToday + Math.abs(net) > DIRECT_SEND_DAILY_CAP) {
+        throw new GameError(
+          "PUSHING_CAP",
+          `Accepting this offer would exceed the daily net-transfer limit of ${DIRECT_SEND_DAILY_CAP} resources between these players`,
+        );
+      }
+    }
+  }
+
   // acceptor pays the ask
   await spendResources(
     acceptor.id,

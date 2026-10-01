@@ -25,11 +25,11 @@ export default function Login() {
     setBusy(true);
     setError(null);
     try {
-      const res = await api<{ accessToken: string; refreshToken: string }>("/auth/login", {
+      const res = await api<{ accessToken: string; refreshToken: string; player: { id: string; worldId: string } | null }>("/auth/login", {
         method: "POST",
-        body: { email, password },
+        body: { email: email.trim(), password },
       });
-      await setTokens(res.accessToken, res.refreshToken);
+      await setTokens(res.accessToken, res.refreshToken, res.player?.id, undefined, res.player?.worldId);
       router.replace("/(game)");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Login failed");
@@ -45,7 +45,7 @@ export default function Login() {
         ⚔️ Warband
       </Text>
       <Card>
-        <TextInput
+        <TextInput accessibilityLabel="Email"
           style={inputStyle}
           placeholder="Email"
           placeholderTextColor={colors.textDim}
@@ -54,7 +54,7 @@ export default function Login() {
           value={email}
           onChangeText={setEmail}
         />
-        <TextInput
+        <TextInput accessibilityLabel="Password"
           style={inputStyle}
           placeholder="Password"
           placeholderTextColor={colors.textDim}
@@ -65,6 +65,7 @@ export default function Login() {
         {error ? <Text style={{ color: colors.red, marginBottom: spacing.md }}>{error}</Text> : null}
         <Button title="Log in" onPress={submit} loading={busy} disabled={!email || !password} />
       </Card>
+      <Link href="/(auth)/recovery" style={{ color: colors.blue, textAlign: "center", padding: spacing.md }}>Forgot password?</Link>
       <Link href="/(auth)/register" style={{ color: colors.blue, textAlign: "center", marginTop: spacing.md }}>
         New commander? Create an account
       </Link>

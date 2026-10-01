@@ -1,0 +1,55 @@
+// Temporary review probes: assert observed defects, not desired behavior.
+import { beforeEach, expect, it, vi } from "vitest";
+
+vi.mock("expo-secure-store", () => ({
+  getItemAsync: vi.fn(async () => null),
+  setItemAsync: vi.fn(async () => undefined),
+  deleteItemAsync: vi.fn(async () => undefined),
+}));
+vi.mock("expo-constants", () => ({ default: { expoConfig: { extra: {} } } }));
+import { tryRefresh } from "../src/api/client";
+import { useSession } from "../src/stores/session";
+
+const fetchMock = vi.fn();
+vi.stubGlobal("fetch", fetchMock);
+beforeEach(() => {
+  fetchMock.mockReset();
+  useSession.setState({ accessToken: "A1", refreshToken: "AR1", playerId: "A", hydrated: true });
+});
+
+it("REPRO: a late refresh restores a session after logout", async () => {
+  let finish!: (value: unknown) => void;
+  fetchMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  fetchMock.mockResolvedValue({ ok: true, status: 204 });
+  const pending = tryRefresh();
+  await useSession.getState().logout();
+  expect(useSession.getState().accessToken).toBeNull();
+  finish({ ok: true, status: 200, json: async () => ({ accessToken: "A2", refreshToken: "AR2" }) });
+  await pending;
+  expect(useSession.getState().accessToken).toBe("A2");
+});
+
+it("REPRO: an old account refresh overwrites the new account's tokens", async () => {
+  let finish!: (value: unknown) => void;
+  fetchMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  fetchMock.mockResolvedValue({ ok: true, status: 204 });
+  const pending = tryRefresh();
+  await useSession.getState().logout();
+  await useSession.getState().setTokens("B1", "BR1", "B");
+  finish({ ok: true, status: 200, json: async () => ({ accessToken: "A2", refreshToken: "AR2" }) });
+  await pending;
+  expect(useSession.getState().accessToken).toBe("A2");
+  expect(useSession.getState().playerId).toBe("B");
+});
+
+it("REPRO: an old refresh rejection logs the new account out", async () => {
+  let finish!: (value: unknown) => void;
+  fetchMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  fetchMock.mockResolvedValue({ ok: true, status: 204 });
+  const pending = tryRefresh();
+  await useSession.getState().logout();
+  await useSession.getState().setTokens("B1", "BR1", "B");
+  finish({ ok: false, status: 401 });
+  await pending;
+  expect(useSession.getState().accessToken).toBeNull();
+});

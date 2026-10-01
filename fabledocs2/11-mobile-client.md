@@ -38,10 +38,14 @@ the single owner of server state, query keys as the invalidation vocabulary,
 single-flight token refresh, narrow jittered reconnect refetch, tokens in
 `expo-secure-store`, cache cleared on logout so accounts never see each other's
 data. What v1 got wrong: countdowns compared server timestamps against
-`Date.now()` (device wall time — D13's target), every ticking timer re-rendered
-its component once per second, resume-from-background had no protocol, and
-mutations carried no idempotency keys.
-[01-v1-postmortem.md](01-v1-postmortem.md) has the itemized list.
+`Date.now()` (device wall time — D13's target; live v1 patched this in
+2026-08 with Date-header skew estimation, §6.3 — a stopgap, not the design),
+every ticking timer re-rendered its component once per second,
+resume-from-background had no protocol, and mutations carried no idempotency
+keys. [01-v1-postmortem.md](01-v1-postmortem.md) has the itemized list; the
+2026-08 fix waves also closed several client gaps this doc now records in
+place (alliance management UI §3, tap routing §3.1, interpolation rule §4,
+reset ordering §4).
 
 ## 3. App structure and screen inventory
 
@@ -74,6 +78,43 @@ lands*; the server answers with the computed launch time, both render as server
 timestamps, and the command center lists scheduled sends with their reserved
 troops and a cancel action.
 
+> **v1 status (2026-08).** Live v1's client caught up on several of these
+> rows before the rebuild: the alliance screen is now a full management
+> surface — applications inbox with accept/decline (officers + leaders),
+> invite-by-name, kick/promote/demote/transfer-leadership, leave with a
+> confirm (`apps/mobile/app/(game)/alliance.tsx`), with client-side
+> validation matching the server's Zod schemas so rejects are previews, not
+> surprises. Report detail renders SUPPORT/CONQUEST/TRADE payloads and the
+> defender-side "you were scouted" report (by/origin/target). Two rally
+> lessons carry into v2 verbatim: hidden-tab screens stay mounted, so
+> prefills (map "Attack", report "Attack again") MUST re-apply on *focus* —
+> `useState` initializers run once — and the unit picker filters by mission
+> kind (no nobles outside attacks, scouts-only for SCOUT), mirroring server
+> rules so the error path is for race conditions, not normal use.
+
+### 3.1 Notification tap routing
+
+Push taps deep-link; [10 §7](10-realtime-and-notifications.md) owns the
+payload contract (`{ screen, reportId?, villageId? }`). The client half,
+live in v1 (`apps/mobile/app/(game)/_layout.tsx`) and kept:
+
+- One `route(response)` handler serves both delivery paths: the
+  foreground/background listener
+  (`addNotificationResponseReceivedListener`) *and* cold start
+  (`getLastNotificationResponseAsync` — the app was launched by the tap).
+  The two overlap on cold start; dedupe by
+  `notification.request.identifier` or the report screen opens twice.
+- Routing is a closed switch over `screen`: `"report"` → report detail
+  (`reportId`), `"reports"` → inbox, `"alliance"` → alliance tab,
+  `"village"` → set the active village (`villageId`), then home. Unknown
+  screens no-op — an old bundle must ignore payloads from a newer server
+  (§13).
+- Registration is best-effort and passes the EAS `projectId` explicitly
+  (`getExpoPushTokenAsync({ projectId })` — dev-client/EAS builds cannot
+  infer it; Expo Go can). A denied permission or a failed upload logs and
+  moves on; push is an accelerant, never a dependency (§9 of the realtime
+  doc owns that promise).
+
 ## 4. The three state layers
 
 Strict ownership. Every piece of state has exactly one home; the review
@@ -87,6 +128,30 @@ question for any new state is "which row?"
 
 The moment server data is copied into Zustand there are two sources of truth
 and one of them is stale; the rule is mechanical so the review is mechanical.
+
+**The one-interpolation rule.** Resources are the only server quantity the
+client animates between refetches, and exactly one function may do the math.
+v1's version (`apps/mobile/src/lib/resources.ts`, `interpolateResources`):
+`stored + rate × hours` since the server sync, floored, capped at warehouse
+capacity — precisely what the server settles to. Every surface that *shows
+or compares* amounts imports it: the resource bar AND build/train
+affordability checks. v1 shipped the bug this rule prevents: buttons
+compared costs against the raw fetched snapshot while the bar interpolated,
+so a build the bar said you could afford sat disabled (or bounced with
+`INSUFFICIENT_RESOURCES` a refetch later). In v2 the shared math is `peek`
+in `client-core`; the rule is the same — one function, imported everywhere,
+fed by `serverNow()`.
+
+**Reset ordering on world switch / join.** The game store (active village
+id, rally prefills) resets **only after the mutation succeeds**; then the
+query cache clears; then the socket reconnects (a fresh handshake re-derives
+player/world/alliance rooms). v1 learned the ordering both ways: resetting
+before the request let the layout's adopt-a-village effect re-adopt a
+village from the *old* world's still-warm cache, and a failed switch left
+the player with an emptied store for a world they never left. The adopt
+effect is also the standing self-repair for a dangling `activeVillageId`
+(world switch, village conquered): whenever the fetched village list no
+longer contains the active id, adopt the first village in the list.
 
 **The query-key vocabulary** is the shared language of this doc and
 [10 §4](10-realtime-and-notifications.md). It lives in `packages/client-core`
@@ -122,6 +187,11 @@ The client speaks only through a typed wrapper generated from
 and error codes come from one registry. A hand-typed URL string in a screen
 fails review; a response is parsed (not cast) so contract drift surfaces as a
 loud client error in development, not a silent `undefined` in production.
+
+The server base URL has exactly one home (v1: `src/api/config.ts`, 2026-08 —
+before that the REST client and the socket module resolved their own
+fallbacks and could point at *different hosts* in dev, a bug that presents as
+"sockets are broken" and is really configuration drift).
 
 ### 5.2 Single-flight token refresh (kept from v1)
 
@@ -221,6 +291,29 @@ can only ever mis-*display* — it can never change an outcome.
 `isSynced()` is false until one valid sample exists; countdowns MUST NOT render
 before that (skeleton state, §7).
 
+### 6.3 The v1 interim: Date-header skew (2026-08)
+
+Live v1 retrofitted a lighter version of §6.2, worth knowing because it runs
+today (`apps/mobile/src/api/clock.ts`) and because it demonstrates the same
+NTP idea on a zero-cost transport: every REST response's standard HTTP
+`Date` header is a free server-time sample, noted by the API client on every
+call. Each sample is corrected by `+rtt/2` (the header is stamped at
+response generation, roughly mid-round-trip — uncompensated, a slow request
+reads as skew and every countdown lurches); samples with `rtt > 5 s` are
+discarded outright (a stalled request says nothing about the clock); and a
+sample noticeably slower than the best RTT seen in a 5-minute window is
+rejected as latency, not skew — the min-RTT preference of §6.2, windowed so
+a network change (Wi-Fi → cellular) can't pin an unreachable minimum. The
+`Date` header has 1 s resolution, so a ±3 s deadband snaps small skew to
+zero rather than jittering healthy clocks. `serverNow() = Date.now() + skew`
+feeds every countdown and the §4 resource interpolation.
+
+What it lacks — and why §6.2 supersedes it: the base is still the *settable*
+device wall clock (an NTP step or user fidget mid-session shifts every
+timer until the next sample), 1 s header resolution against a 100 ms grid,
+and no `isSynced()` gate. The monotonic base plus the min-RTT ring keeps
+the sampling insight and removes all three.
+
 ## 7. Resume from background
 
 iOS suspends the process; the monotonic clock MAY pause during suspension, so a
@@ -298,7 +391,7 @@ even for 300 ms — teaches the player that timers are approximate, which in a
 | Send / schedule command | **No** — pending until `resolve_at` returns | landing slot is the gameplay |
 | Queue build / train, mint coin | **No** | server computes cost, duration, queue position |
 | Market: send, offer, accept | **No** | escrow and merchant math are server truth |
-| Mark report read | Yes | cosmetic, idempotent, invisible to others |
+| Mark report read | Yes — but write BOTH caches: the list entry and `["report", id]` (v1 lesson: marking read from the list left the cached detail unread) | cosmetic, idempotent, invisible to others |
 | Toggle share-attacks / notification prefs | Yes | reversible preference |
 | Chat message | Pending bubble ("sending…"), confirm on response | visible to others → must not fake confirmation |
 | Map bookmark | Yes | client-local state (§4) |
@@ -414,12 +507,15 @@ optimism ban (§9): a brief honest gap beats a smooth fiction.
 
 | Concern | v1 | v2 |
 |---|---|---|
-| Countdown time base | `Date.now()` vs server timestamps | monotonic + min-RTT offset (§6) |
+| Countdown time base | `Date.now()` raw; since 2026-08 Date-header skew + rtt/2 (§6.3) | monotonic + min-RTT offset (§6) |
 | Timer rendering | 1 shared interval, re-render per subscriber per second | 1 shared tick, UI-thread text, zero commits (§8) |
 | Resume | none (queries refetched on focus, timers ticked stale) | §7 state machine, resync-before-render |
 | Mutations | no idempotency; double-tap = double order | per-intent keys (§5.3) |
 | Reconnect refetch | narrow curated set + jitter (good) | kept, subsumed by watermark resync ([10 §5](10-realtime-and-notifications.md)) |
 | Token refresh | single-flight (good) | kept verbatim |
+| Resource display | one interpolation function shared by bar + affordability (2026-08) | same rule via `client-core` `peek` (§4) |
+| Alliance management | full UI since 2026-08 (§3) | kept, plus ops planner |
+| Notification taps | closed-switch deep-link router (2026-08, §3.1) | kept verbatim |
 | Scheduled sends | n/a | rally slot picker + command center (D8) |
 
 ## 16. Common mistakes
@@ -442,6 +538,12 @@ optimism ban (§9): a brief honest gap beats a smooth fiction.
   retry loop says speed up. Surface it.
 - **Per-screen error handling.** Fifteen bespoke toasts later, the taxonomy
   is decoration. One mapping table (§12), imported everywhere.
+- **Letting a deferred callback outlive its owner.** v1's jittered reconnect
+  refetch was a `setTimeout` that survived `disconnectSocket()` — after a
+  logout or account switch it fired invalidations against a cleared cache.
+  Every timer/subscription created by a module with a teardown path is
+  cleared in that teardown, no exceptions; the resume state machine (§7) is
+  where such stragglers otherwise hide.
 
 ## 17. Exercises
 

@@ -9,7 +9,8 @@ import {
   travelTimeMs,
   updateAllianceSchema,
 } from "@warband/shared";
-import { gameTx, prisma, type Tx } from "../lib/prisma";
+import { prisma, type Tx } from "../lib/prisma";
+import { allianceTx } from "../services/allianceLock";
 import { scheduleGameJob } from "../lib/queues";
 import { emitToAlliance, emitToPlayer, refreshAllianceRoom } from "../lib/socket";
 import { pushToPlayer } from "../lib/push";
@@ -155,7 +156,7 @@ export function allianceRoutes(app: FastifyInstance) {
       if (!isClean(body.tag) || !isClean(body.name)) {
         throw new GameError("PROFANITY", "Choose a different tag or name");
       }
-      const alliance = await gameTx(async (tx) => {
+      const alliance = await allianceTx(req.worldId, async (tx) => {
         const me = await loadMember(tx, req.playerId);
         if (me.allianceId) throw new GameError("ALREADY_IN_ALLIANCE", "Leave your alliance first");
         if (me.allianceJoinCooldownUntil && me.allianceJoinCooldownUntil > now()) {
@@ -183,6 +184,15 @@ export function allianceRoutes(app: FastifyInstance) {
       refreshAllianceRoom(req.playerId, null, alliance.id);
       return reply.code(201).send({ alliance });
     } catch (err) {
+      // the ci unique index is the authoritative tag check — the in-tx
+      // insensitive pre-check can race a concurrent create
+      const e = err as { code?: string; meta?: { target?: unknown } };
+      if (e.code === "P2002") {
+        const target = Array.isArray(e.meta?.target) ? e.meta.target.join(",") : String(e.meta?.target ?? "");
+        if (target.includes("tag")) {
+          return sendError(reply, new GameError("TAG_TAKEN", "Tag already in use"));
+        }
+      }
       return sendError(reply, err);
     }
   });
@@ -220,7 +230,7 @@ export function allianceRoutes(app: FastifyInstance) {
     try {
       const body = parse(updateAllianceSchema, req.body);
       if (body.name && !isClean(body.name)) throw new GameError("PROFANITY", "Choose a different name");
-      await gameTx(async (tx) => {
+      await allianceTx(req.worldId, async (tx) => {
         const me = await loadMember(tx, req.playerId);
         requireOfficer(me, req.params.id);
         await tx.alliance.update({ where: { id: req.params.id }, data: body });
@@ -235,7 +245,7 @@ export function allianceRoutes(app: FastifyInstance) {
   app.post<{ Params: { id: string } }>("/alliances/:id/invites", async (req, reply) => {
     try {
       const body = parse(inviteSchema, req.body);
-      const invited = await gameTx(async (tx) => {
+      const invited = await allianceTx(req.worldId, async (tx) => {
         const me = await loadMember(tx, req.playerId);
         requireOfficer(me, req.params.id);
         const target = await tx.player.findFirst({
@@ -264,7 +274,7 @@ export function allianceRoutes(app: FastifyInstance) {
 
   app.post<{ Params: { id: string } }>("/alliances/:id/applications", async (req, reply) => {
     try {
-      await gameTx(async (tx) => {
+      await allianceTx(req.worldId, async (tx) => {
         const me = await loadMember(tx, req.playerId);
         if (me.allianceId) throw new GameError("ALREADY_IN_ALLIANCE", "Leave your alliance first");
         if (me.allianceJoinCooldownUntil && me.allianceJoinCooldownUntil > now()) {
@@ -283,6 +293,7 @@ export function allianceRoutes(app: FastifyInstance) {
           update: { kind: "APPLICATION", expiresAt: addMs(now(), INVITE_EXPIRY_HOURS * 3_600_000) },
         });
       });
+      emitToAlliance(req.params.id, "alliance:application", {});
       return reply.code(201).send({ ok: true });
     } catch (err) {
       return sendError(reply, err);
@@ -323,7 +334,7 @@ export function allianceRoutes(app: FastifyInstance) {
   // Accept/decline — works for both invite (player accepts) and application (officer accepts)
   app.post<{ Params: { id: string } }>("/invites/:id/accept", async (req, reply) => {
     try {
-      const joined = await gameTx(async (tx) => {
+      const joined = await allianceTx(req.worldId, async (tx) => {
         const invite = await tx.allianceInvite.findUnique({
           where: { id: req.params.id },
           include: { player: true },
@@ -359,7 +370,7 @@ export function allianceRoutes(app: FastifyInstance) {
 
   app.post<{ Params: { id: string } }>("/invites/:id/decline", async (req, reply) => {
     try {
-      await gameTx(async (tx) => {
+      await allianceTx(req.worldId, async (tx) => {
         const invite = await tx.allianceInvite.findUnique({ where: { id: req.params.id } });
         if (!invite) return;
         const me = await loadMember(tx, req.playerId);
@@ -380,7 +391,7 @@ export function allianceRoutes(app: FastifyInstance) {
     "/alliances/:id/members/:playerId",
     async (req, reply) => {
       try {
-        const jobs = await gameTx(async (tx) => {
+        const jobs = await allianceTx(req.worldId, async (tx) => {
           const kicker = await loadMember(tx, req.playerId);
           const target = await tx.player.findUnique({ where: { id: req.params.playerId } });
           if (!target || target.allianceId !== req.params.id) {
@@ -402,7 +413,24 @@ export function allianceRoutes(app: FastifyInstance) {
           });
           return expelMemberSupport(tx, target.id, req.params.id);
         });
-        for (const j of jobs) await scheduleGameJob("command.return", j.entityId, j.delayMs);
+        // Post-commit: the kick already committed — reconcile recovers lost jobs
+        for (const j of jobs) {
+          await scheduleGameJob("command.return", j.entityId, j.delayMs).catch((err) =>
+            req.log.error({ err }, "expel scheduling failed; reconcile will recover"),
+          );
+        }
+        // Tell the TARGET first, while their sockets are still in their player
+        // room — refreshAllianceRoom removes them from the alliance room, so
+        // the member-left broadcast below never reaches them. Without this the
+        // kicked player's app kept rendering a frozen alliance UI (its polls
+        // 403 silently) until an unrelated /me refetch.
+        emitToPlayer(req.params.playerId, "alliance:kicked", { allianceId: req.params.id });
+        void pushToPlayer(
+          req.params.playerId,
+          "Removed from alliance",
+          "You have been removed from your alliance.",
+          { screen: "alliance" },
+        );
         refreshAllianceRoom(req.params.playerId, req.params.id, null);
         emitToAlliance(req.params.id, "alliance:member-left", { playerId: req.params.playerId });
         return reply.send({ ok: true });
@@ -418,7 +446,7 @@ export function allianceRoutes(app: FastifyInstance) {
     async (req, reply) => {
       try {
         const body = parse(memberRoleSchema, req.body);
-        await gameTx(async (tx) => {
+        await allianceTx(req.worldId, async (tx) => {
           const me = await loadMember(tx, req.playerId);
           if (me.allianceId !== req.params.id || me.role !== "LEADER") {
             throw new GameError("FORBIDDEN", "Leader only");
@@ -436,6 +464,13 @@ export function allianceRoutes(app: FastifyInstance) {
             await tx.player.update({ where: { id: target.id }, data: { role: body.role } });
           }
         });
+        // without fanout the promoted/demoted player's open app kept its old
+        // role-gated UI (and after a transfer the old leader kept leader
+        // controls) until an unrelated refetch
+        emitToAlliance(req.params.id, "alliance:role-changed", {
+          playerId: req.params.playerId,
+          role: body.role,
+        });
         return reply.send({ ok: true });
       } catch (err) {
         return sendError(reply, err);
@@ -445,7 +480,7 @@ export function allianceRoutes(app: FastifyInstance) {
 
   app.post<{ Params: { id: string } }>("/alliances/:id/leave", async (req, reply) => {
     try {
-      const jobs = await gameTx(async (tx) => {
+      const jobs = await allianceTx(req.worldId, async (tx) => {
         const me = await loadMember(tx, req.playerId);
         if (me.allianceId !== req.params.id) throw new GameError("NOT_FOUND", "Not in this alliance");
         const memberCount = await tx.player.count({ where: { allianceId: req.params.id } });
@@ -469,7 +504,12 @@ export function allianceRoutes(app: FastifyInstance) {
         }
         return jobs;
       });
-      for (const j of jobs) await scheduleGameJob("command.return", j.entityId, j.delayMs);
+      // Post-commit: the leave already committed — reconcile recovers lost jobs
+      for (const j of jobs) {
+        await scheduleGameJob("command.return", j.entityId, j.delayMs).catch((err) =>
+          req.log.error({ err }, "expel scheduling failed; reconcile will recover"),
+        );
+      }
       refreshAllianceRoom(req.playerId, req.params.id, null);
       emitToAlliance(req.params.id, "alliance:member-left", { playerId: req.playerId });
       return reply.send({ ok: true });
@@ -512,7 +552,7 @@ export function allianceRoutes(app: FastifyInstance) {
       if (!isClean(body.body)) {
         return reply.code(400).send({ code: "PROFANITY", message: "Keep it civil" });
       }
-      const { message, mentioned } = await gameTx(async (tx) => {
+      const { message, mentioned } = await allianceTx(req.worldId, async (tx) => {
         const me = await loadMember(tx, req.playerId);
         if (me.allianceId !== req.params.id) throw new GameError("FORBIDDEN", "Members only");
         const message = await tx.allianceMessage.create({
@@ -545,7 +585,7 @@ export function allianceRoutes(app: FastifyInstance) {
     "/alliances/:id/messages/:messageId",
     async (req, reply) => {
       try {
-        await gameTx(async (tx) => {
+        await allianceTx(req.worldId, async (tx) => {
           const me = await loadMember(tx, req.playerId);
           requireOfficer(me, req.params.id);
           await tx.allianceMessage.updateMany({
@@ -575,6 +615,7 @@ export function allianceRoutes(app: FastifyInstance) {
           targetVillage: { player: { allianceId: req.params.id, shareIncomingAttacks: true } },
         },
         orderBy: { arrivesAt: "asc" },
+        take: 100, // soonest 100 — the war room is a triage view, not an archive
         select: {
           id: true,
           arrivesAt: true,

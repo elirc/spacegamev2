@@ -186,3 +186,18 @@ export async function recomputePoints(villageId: string, tx: Tx) {
   }
   return points;
 }
+
+/**
+ * Re-sum a player's total from their current village rows. Needed when a
+ * village LEAVES a player (conquest) — recomputePoints only refreshes the
+ * village's current owner, so the loser's total would keep the lost points
+ * until their next build completed.
+ */
+export async function recomputePlayerPoints(playerId: string, tx: Tx) {
+  await tx.$queryRaw`SELECT id FROM "Player" WHERE id = ${playerId} FOR UPDATE`;
+  const sum = await tx.village.aggregate({
+    where: { playerId },
+    _sum: { points: true },
+  });
+  await tx.player.update({ where: { id: playerId }, data: { points: sum._sum.points ?? 0 } });
+}

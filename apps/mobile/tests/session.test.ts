@@ -11,6 +11,8 @@ vi.mock("expo-secure-store", () => ({
   setItemAsync: vi.fn(async (k: string, v: string) => void store.set(k, v)),
   deleteItemAsync: vi.fn(async (k: string) => void store.delete(k)),
 }));
+// session.ts resolves API_URL via src/api/config (expo-constants)
+vi.mock("expo-constants", () => ({ default: { expoConfig: { extra: {} } } }));
 
 import { useSession } from "../src/stores/session";
 

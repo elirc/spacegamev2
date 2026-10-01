@@ -6,12 +6,18 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
-import { DIRECT_SEND_DAILY_CAP, MAX_OPEN_OFFERS_PER_VILLAGE } from "@warband/shared";
+import {
+  DIRECT_SEND_DAILY_CAP,
+  MAX_OPEN_OFFERS_PER_VILLAGE,
+  merchantsForLevel,
+  merchantsNeeded,
+} from "@warband/shared";
 import { gameTx, prisma } from "../src/lib/prisma";
 import { redisConnection } from "../src/lib/redis";
 import { gameQueue } from "../src/lib/queues";
-import { availableMerchants, createOffer } from "../src/services/market";
+import { acceptOffer, availableMerchants, createOffer, sendResources } from "../src/services/market";
 import { depositResources, spendResources } from "../src/services/economy";
+import { sendCommand } from "../src/services/commands";
 import { createEvent, eventStandings, handleEventStart } from "../src/services/events";
 import { buildApp } from "../src/app";
 import { ensureWorld } from "../src/services/worldgen";
@@ -173,6 +179,46 @@ describe("refresh-token rotation & revocation", () => {
     expect(player.name).toMatch(/^Deleted-/);
     expect(player.points).toBe(0);
   });
+
+  it("deleting a leader's account promotes a successor instead of orphaning the alliance", async () => {
+    const leader = await makePlayer();
+    const member = await makePlayer();
+    const alliance = await prisma.alliance.create({
+      data: { worldId, tag: `D${Math.random().toString(36).slice(2, 6)}`, name: "Doomed" },
+    });
+    await prisma.player.update({
+      where: { id: leader.playerId },
+      data: { allianceId: alliance.id, role: "LEADER" },
+    });
+    await prisma.player.update({
+      where: { id: member.playerId },
+      data: { allianceId: alliance.id, role: "MEMBER" },
+    });
+
+    const res = await app.inject({ method: "DELETE", url: "/account", headers: leader.auth });
+    expect(res.statusCode).toBe(200);
+
+    // alliance survives with a functioning leader
+    expect(await prisma.alliance.findUnique({ where: { id: alliance.id } })).not.toBeNull();
+    const successor = await prisma.player.findUniqueOrThrow({ where: { id: member.playerId } });
+    expect(successor.role).toBe("LEADER");
+    const deleted = await prisma.player.findUniqueOrThrow({ where: { id: leader.playerId } });
+    expect(deleted.allianceId).toBeNull();
+  });
+
+  it("deleting the sole member's account disbands the alliance", async () => {
+    const leader = await makePlayer();
+    const alliance = await prisma.alliance.create({
+      data: { worldId, tag: `S${Math.random().toString(36).slice(2, 6)}`, name: "Solo" },
+    });
+    await prisma.player.update({
+      where: { id: leader.playerId },
+      data: { allianceId: alliance.id, role: "LEADER" },
+    });
+    const res = await app.inject({ method: "DELETE", url: "/account", headers: leader.auth });
+    expect(res.statusCode).toBe(200);
+    expect(await prisma.alliance.findUnique({ where: { id: alliance.id } })).toBeNull();
+  });
 });
 
 describe("market: merchant reservation + offer cap", () => {
@@ -295,6 +341,145 @@ describe("market: anti-pushing direct-send cap", () => {
     });
     expect(fresh.statusCode).toBe(201);
   }, 120_000);
+
+  it("offer net imbalance and direct sends draw on ONE shared budget, in both orders", async () => {
+    // Order A: sends first, then a lopsided offer — the accept must be blocked.
+    const s1 = await makePlayer();
+    const r1 = await makePlayer();
+    await setBuilding(s1.village.id, "MARKET", 100); // 200 merchants (DB-direct)
+    await setBuilding(s1.village.id, "WAREHOUSE", 30);
+    await setBuilding(r1.village.id, "MARKET", 100);
+    await setBuilding(r1.village.id, "WAREHOUSE", 30);
+    await setResources(s1.village.id, 300_000, 300_000, 300_000);
+    await setResources(r1.village.id, 300_000, 300_000, 300_000);
+
+    await gameTx((tx) =>
+      sendResources(tx, {
+        playerId: s1.playerId,
+        originVillageId: s1.village.id,
+        targetVillageId: r1.village.id,
+        wood: 60_000, clay: 0, iron: 0,
+      }),
+    );
+    // 90k-for-30k (exactly 3:1) → net 60k s1→r1; 60k sent + 60k net > 100k cap
+    const offer1 = await gameTx((tx) =>
+      createOffer(tx, {
+        playerId: s1.playerId,
+        villageId: s1.village.id,
+        offer: { wood: 90_000, clay: 0, iron: 0 },
+        ask: { wood: 30_000, clay: 0, iron: 0 },
+      }),
+    );
+    await expect(
+      gameTx((tx) =>
+        acceptOffer(tx, { playerId: r1.playerId, offerId: offer1.id, villageId: r1.village.id }),
+      ),
+    ).rejects.toMatchObject({ code: "PUSHING_CAP" });
+
+    // Order B (the previously-open direction): lopsided offer first, then a
+    // direct send — the SEND must now see the offer imbalance and be blocked.
+    const s2 = await makePlayer();
+    const r2 = await makePlayer();
+    await setBuilding(s2.village.id, "MARKET", 100);
+    await setBuilding(s2.village.id, "WAREHOUSE", 30);
+    await setBuilding(r2.village.id, "MARKET", 100);
+    await setBuilding(r2.village.id, "WAREHOUSE", 30);
+    await setResources(s2.village.id, 300_000, 300_000, 300_000);
+    await setResources(r2.village.id, 300_000, 300_000, 300_000);
+
+    const offer2 = await gameTx((tx) =>
+      createOffer(tx, {
+        playerId: s2.playerId,
+        villageId: s2.village.id,
+        offer: { wood: 90_000, clay: 0, iron: 0 },
+        ask: { wood: 30_000, clay: 0, iron: 0 },
+      }),
+    );
+    await gameTx((tx) =>
+      acceptOffer(tx, { playerId: r2.playerId, offerId: offer2.id, villageId: r2.village.id }),
+    ); // net 60k s2→r2, under the cap on its own
+    await expect(
+      gameTx((tx) =>
+        sendResources(tx, {
+          playerId: s2.playerId,
+          originVillageId: s2.village.id,
+          targetVillageId: r2.village.id,
+          wood: 60_000, clay: 0, iron: 0,
+        }),
+      ),
+    ).rejects.toMatchObject({ code: "PUSHING_CAP" });
+  }, 120_000);
+
+  it("PUSHING-CAP RACE: concurrent sends from two villages cannot both slip under the cap", async () => {
+    const sender = await makePlayer();
+    const recipient = await makePlayer();
+    // second market village on a free tile (random coords, P2002 retry)
+    let second;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        second = await prisma.village.create({
+          data: {
+            worldId,
+            playerId: sender.playerId,
+            name: "Second market",
+            x: Math.floor(Math.random() * 400) + 50,
+            y: Math.floor(Math.random() * 400) + 50,
+          },
+        });
+        break;
+      } catch (err) {
+        if ((err as { code?: string }).code === "P2002" && attempt < 10) continue;
+        throw err;
+      }
+    }
+    // each send is ~60% of the cap — together they must overflow it. Level-60
+    // market (DB-direct) has 120 merchants, comfortably above what one send
+    // needs, so merchant capacity can never mask the cap check.
+    const amount = Math.floor(DIRECT_SEND_DAILY_CAP * 0.6);
+    expect(merchantsNeeded(amount)).toBeLessThanOrEqual(merchantsForLevel(60));
+    for (const villageId of [sender.village.id, second.id]) {
+      await setBuilding(villageId, "MARKET", 60);
+      await setBuilding(villageId, "WAREHOUSE", 30);
+      await setResources(villageId, 500_000, 500_000, 500_000);
+    }
+
+    const attempts = await Promise.allSettled([
+      gameTx((tx) =>
+        sendResources(tx, {
+          playerId: sender.playerId,
+          originVillageId: sender.village.id,
+          targetVillageId: recipient.village.id,
+          wood: amount, clay: 0, iron: 0,
+        }),
+      ),
+      gameTx((tx) =>
+        sendResources(tx, {
+          playerId: sender.playerId,
+          originVillageId: second.id,
+          targetVillageId: recipient.village.id,
+          wood: amount, clay: 0, iron: 0,
+        }),
+      ),
+    ]);
+    const fulfilled = attempts.filter((a) => a.status === "fulfilled");
+    const rejected = attempts.filter((a) => a.status === "rejected") as PromiseRejectedResult[];
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].reason).toMatchObject({ code: "PUSHING_CAP" });
+
+    // whatever actually shipped stays within the cap
+    const shipped = await prisma.tradeShipment.aggregate({
+      where: {
+        kind: "SEND",
+        fromVillage: { playerId: sender.playerId },
+        toVillage: { playerId: recipient.playerId },
+      },
+      _sum: { wood: true, clay: true, iron: true },
+    });
+    expect(
+      (shipped._sum.wood ?? 0) + (shipped._sum.clay ?? 0) + (shipped._sum.iron ?? 0),
+    ).toBeLessThanOrEqual(DIRECT_SEND_DAILY_CAP);
+  }, 120_000);
 });
 
 describe("events: scoping + bounded standings", () => {
@@ -345,6 +530,33 @@ describe("events: scoping + bounded standings", () => {
     expect(s2?.score).toBe(3_000_000);
     expect(standings.indexOf(s1!)).toBeLessThan(standings.indexOf(s2!));
     expect(standings.length).toBeLessThanOrEqual(10); // bounded
+  }, 90_000);
+
+  it("a player who joins mid-sprint gets a baseline row and can score", async () => {
+    const event = await createEvent({
+      worldId,
+      type: "POINTS_SPRINT",
+      startsInMinutes: 0,
+      durationHours: 1,
+      prizeWood: 0,
+      prizeClay: 0,
+      prizeIron: 0,
+    });
+    await handleEventStart(event.id);
+
+    // registered AFTER the sprint started — used to be invisible to standings
+    const late = await makePlayer();
+    const score = await prisma.eventScore.findUnique({
+      where: { eventId_playerId: { eventId: event.id, playerId: late.playerId } },
+    });
+    expect(score).not.toBeNull();
+
+    await prisma.player.update({
+      where: { id: late.playerId },
+      data: { points: { increment: 7_000_000 } },
+    });
+    const standings = await eventStandings(event.id, 10);
+    expect(standings.find((s) => s.playerId === late.playerId)?.score).toBe(7_000_000);
   }, 90_000);
 });
 
@@ -499,4 +711,102 @@ describe("rankings", () => {
       expect(rows[i - 1].points).toBeGreaterThanOrEqual(rows[i].points);
     }
   });
+});
+
+describe("account deletion: ghost-support cleanup", () => {
+  it("removes stationed support, cancels marching SUPPORT, and leaves the host's own garrison alone", async () => {
+    const a = await makePlayer();
+    const b = await makePlayer();
+    // B's own garrison — must survive A's deletion untouched
+    await prisma.villageUnit.create({
+      data: { villageId: b.village.id, unitType: "SPEAR", count: 15 },
+    });
+    // A's support already stationed in B's village
+    await prisma.villageUnit.create({
+      data: {
+        villageId: b.village.id,
+        unitType: "SWORD",
+        count: 25,
+        supportFromVillageId: a.village.id,
+      },
+    });
+    // A's support still marching toward B
+    await prisma.villageUnit.create({
+      data: { villageId: a.village.id, unitType: "SPEAR", count: 10 },
+    });
+    const marching = await gameTx((tx) =>
+      sendCommand(tx, {
+        playerId: a.playerId,
+        originVillageId: a.village.id,
+        targetVillageId: b.village.id,
+        kind: "SUPPORT",
+        units: { SPEAR: 10 },
+      }),
+    );
+    const aVillageIds = (
+      await prisma.village.findMany({ where: { playerId: a.playerId }, select: { id: true } })
+    ).map((v) => v.id);
+    expect(aVillageIds.length).toBeGreaterThan(0);
+
+    const del = await app.inject({ method: "DELETE", url: "/account", headers: a.auth });
+    expect(del.statusCode).toBe(200);
+
+    // no ghost stacks left anywhere pointing back at A's former villages
+    expect(
+      await prisma.villageUnit.count({ where: { supportFromVillageId: { in: aVillageIds } } }),
+    ).toBe(0);
+    // the in-flight support died with the account instead of arriving later
+    const cancelled = await prisma.command.findUniqueOrThrow({
+      where: { id: marching.command.id },
+    });
+    expect(cancelled.status).toBe("CANCELLED");
+    // B's own garrison untouched
+    const own = await prisma.villageUnit.findFirst({
+      where: { villageId: b.village.id, unitType: "SPEAR", supportFromVillageId: null },
+    });
+    expect(own?.count).toBe(15);
+  }, 90_000);
+});
+
+describe("admin: ban + audit atomicity", () => {
+  it("ban sets bannedAt, revokes every session, and audits; a failed rename writes no audit row", async () => {
+    const admin = await makePlayer();
+    await prisma.user.update({ where: { id: admin.userId }, data: { role: "ADMIN" } });
+    const target = await makePlayer();
+    // registration issued at least one refresh token to revoke
+    expect(await prisma.refreshToken.count({ where: { userId: target.userId } })).toBeGreaterThan(0);
+
+    const ban = await app.inject({
+      method: "POST",
+      url: "/admin/ban",
+      headers: admin.auth,
+      payload: { playerId: target.playerId, reason: "integration-test ban" },
+    });
+    expect(ban.statusCode).toBe(200);
+
+    const banned = await prisma.user.findUniqueOrThrow({ where: { id: target.userId } });
+    expect(banned.bannedAt).not.toBeNull();
+    expect(await prisma.refreshToken.count({ where: { userId: target.userId } })).toBe(0);
+    const banAudit = await prisma.adminAuditLog.findFirst({
+      where: { adminId: admin.userId, action: "ban" },
+      orderBy: { createdAt: "desc" },
+    });
+    expect(banAudit).not.toBeNull();
+
+    // a rename that fails must not leave an audit row claiming it happened
+    const renameAuditsBefore = await prisma.adminAuditLog.count({
+      where: { adminId: admin.userId, action: "rename" },
+    });
+    const rename = await app.inject({
+      method: "POST",
+      url: "/admin/rename",
+      headers: admin.auth,
+      // syntactically valid uuid that matches no player
+      payload: { kind: "player", id: "00000000-0000-4000-8000-000000000000", name: "GhostRename" },
+    });
+    expect(rename.statusCode).toBeGreaterThanOrEqual(400);
+    expect(
+      await prisma.adminAuditLog.count({ where: { adminId: admin.userId, action: "rename" } }),
+    ).toBe(renameAuditsBefore);
+  }, 90_000);
 });

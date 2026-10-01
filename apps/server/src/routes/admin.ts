@@ -15,38 +15,49 @@ import { authenticate, requireAdmin } from "../plugins/auth";
 import { settleResources } from "../services/economy";
 import { GameError } from "../services/economy";
 import { parse, sendError } from "./helpers";
+import { gameMetrics } from "../lib/operations";
 
 /** Doc 05 §4 — the 5 admin endpoints. Ugly is fine; audited is mandatory. */
 export function adminRoutes(app: FastifyInstance) {
   app.addHook("preHandler", authenticate);
   app.addHook("preHandler", requireAdmin);
+  app.get("/admin/metrics", async (_req, reply) => {
+    try { return reply.send(await gameMetrics()); } catch (err) { return sendError(reply, err); }
+  });
 
-  const audit = (adminId: string, action: string, details: object) =>
-    prisma.adminAuditLog.create({ data: { adminId, action, details } });
+  // Audit rows commit ATOMICALLY with the action ("audited is mandatory"):
+  // writing them after the mutating statement/transaction meant a crash in
+  // between left an applied-but-unaudited admin action (and a 500 for an
+  // action that succeeded).
+  const audit = (db: { adminAuditLog: typeof prisma.adminAuditLog }, adminId: string, action: string, details: object) =>
+    db.adminAuditLog.create({ data: { adminId, action, details } });
 
   // 1. Ban player
   app.post("/admin/ban", async (req, reply) => {
     try {
       const body = parse(adminBanSchema, req.body);
-      const player = await prisma.player.findUnique({
-        where: { id: body.playerId },
-        select: { userId: true },
+      const players = await gameTx(async (tx) => {
+        const player = await tx.player.findUnique({
+          where: { id: body.playerId },
+          select: { userId: true },
+        });
+        if (!player) throw new GameError("NOT_FOUND", "Player not found");
+        await tx.user.update({
+          where: { id: player.userId },
+          data: { bannedAt: new Date(), banReason: body.reason },
+        });
+        // revoke all refresh tokens — bannedAt already blocks refresh, this is
+        // belt-and-braces if the ban is later lifted by direct DB edit
+        await tx.refreshToken.deleteMany({ where: { userId: player.userId } });
+        await tx.session.deleteMany({ where: { userId: player.userId } });
+        await audit(tx, req.userId, "ban", body);
+        return tx.player.findMany({
+          where: { userId: player.userId },
+          select: { id: true },
+        });
       });
-      if (!player) throw new GameError("NOT_FOUND", "Player not found");
-      await prisma.user.update({
-        where: { id: player.userId },
-        data: { bannedAt: new Date(), banReason: body.reason },
-      });
-      // revoke all refresh tokens — bannedAt already blocks refresh, this is
-      // belt-and-braces if the ban is later lifted by direct DB edit
-      await prisma.refreshToken.deleteMany({ where: { userId: player.userId } });
       // handshake rejects banned users from now on; kill live sockets too
-      const players = await prisma.player.findMany({
-        where: { userId: player.userId },
-        select: { id: true },
-      });
       for (const p of players) disconnectPlayerSockets(p.id);
-      await audit(req.userId, "ban", body);
       return reply.send({ ok: true });
     } catch (err) {
       return sendError(reply, err);
@@ -57,14 +68,16 @@ export function adminRoutes(app: FastifyInstance) {
   app.post("/admin/rename", async (req, reply) => {
     try {
       const body = parse(adminRenameSchema, req.body);
-      if (body.kind === "village") {
-        await prisma.village.update({ where: { id: body.id }, data: { name: body.name } });
-      } else if (body.kind === "player") {
-        await prisma.player.update({ where: { id: body.id }, data: { name: body.name } });
-      } else {
-        await prisma.alliance.update({ where: { id: body.id }, data: { name: body.name } });
-      }
-      await audit(req.userId, "rename", body);
+      await gameTx(async (tx) => {
+        if (body.kind === "village") {
+          await tx.village.update({ where: { id: body.id }, data: { name: body.name } });
+        } else if (body.kind === "player") {
+          await tx.player.update({ where: { id: body.id }, data: { name: body.name } });
+        } else {
+          await tx.alliance.update({ where: { id: body.id }, data: { name: body.name } });
+        }
+        await audit(tx, req.userId, "rename", body);
+      });
       return reply.send({ ok: true });
     } catch (err) {
       return sendError(reply, err);
@@ -87,7 +100,7 @@ export function adminRoutes(app: FastifyInstance) {
         },
       });
       if (!village) throw new GameError("NOT_FOUND", "Village not found");
-      await audit(req.userId, "inspect", { villageId: req.params.id });
+      await audit(prisma, req.userId, "inspect", { villageId: req.params.id });
       return reply.send(village);
     } catch (err) {
       return sendError(reply, err);
@@ -108,8 +121,8 @@ export function adminRoutes(app: FastifyInstance) {
             iron: Math.max(0, village.iron + body.iron),
           },
         });
+        await audit(tx, req.userId, "adjust-resources", body);
       });
-      await audit(req.userId, "adjust-resources", body);
       return reply.send({ ok: true });
     } catch (err) {
       return sendError(reply, err);
@@ -120,8 +133,11 @@ export function adminRoutes(app: FastifyInstance) {
   app.post("/admin/worlds", async (req, reply) => {
     try {
       const body = parse(adminCreateWorldSchema, req.body);
-      const world = await prisma.world.create({ data: body });
-      await audit(req.userId, "create-world", body);
+      const world = await gameTx(async (tx) => {
+        const world = await tx.world.create({ data: body });
+        await audit(tx, req.userId, "create-world", body);
+        return world;
+      });
       return reply.code(201).send({ world });
     } catch (err) {
       return sendError(reply, err);
@@ -134,8 +150,10 @@ export function adminRoutes(app: FastifyInstance) {
         z.object({ status: z.enum(["OPEN", "CLOSED", "ARCHIVED"]) }),
         req.body,
       );
-      await prisma.world.update({ where: { id: req.params.id }, data: { status: body.status } });
-      await audit(req.userId, "world-status", { worldId: req.params.id, ...body });
+      await gameTx(async (tx) => {
+        await tx.world.update({ where: { id: req.params.id }, data: { status: body.status } });
+        await audit(tx, req.userId, "world-status", { worldId: req.params.id, ...body });
+      });
       return reply.send({ ok: true });
     } catch (err) {
       return sendError(reply, err);
@@ -155,7 +173,9 @@ export function adminRoutes(app: FastifyInstance) {
         prizeClay: body.prizeClay,
         prizeIron: body.prizeIron,
       });
-      await audit(req.userId, "create-event", { worldId: req.params.id, ...body });
+      // createEvent commits its own writes + schedules Redis jobs, so this
+      // audit can't share its transaction — logged immediately after instead
+      await audit(prisma, req.userId, "create-event", { worldId: req.params.id, ...body });
       return reply.code(201).send({ event });
     } catch (err) {
       return sendError(reply, err);
@@ -166,8 +186,11 @@ export function adminRoutes(app: FastifyInstance) {
   app.post("/admin/broadcast", async (req, reply) => {
     try {
       const body = parse(adminBroadcastSchema, req.body);
-      const news = await prisma.newsCard.create({ data: body });
-      await audit(req.userId, "broadcast", body);
+      const news = await gameTx(async (tx) => {
+        const news = await tx.newsCard.create({ data: body });
+        await audit(tx, req.userId, "broadcast", body);
+        return news;
+      });
       return reply.send({ news });
     } catch (err) {
       return sendError(reply, err);
@@ -179,12 +202,14 @@ export function adminRoutes(app: FastifyInstance) {
   // abusive world-chat messages (alliance chat has officer deletion).
   app.delete<{ Params: { id: string } }>("/admin/world-messages/:id", async (req, reply) => {
     try {
-      const updated = await prisma.worldMessage.updateMany({
-        where: { id: req.params.id, deletedAt: null },
-        data: { deletedAt: new Date() },
+      await gameTx(async (tx) => {
+        const updated = await tx.worldMessage.updateMany({
+          where: { id: req.params.id, deletedAt: null },
+          data: { deletedAt: new Date() },
+        });
+        if (updated.count === 0) throw new GameError("NOT_FOUND", "Message not found");
+        await audit(tx, req.userId, "delete-world-message", { messageId: req.params.id });
       });
-      if (updated.count === 0) throw new GameError("NOT_FOUND", "Message not found");
-      await audit(req.userId, "delete-world-message", { messageId: req.params.id });
       return reply.send({ ok: true });
     } catch (err) {
       return sendError(reply, err);

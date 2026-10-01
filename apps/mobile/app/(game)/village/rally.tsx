@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
-import { Alert, Pressable, ScrollView, Text, TextInput, View } from "react-native";
-import { router } from "expo-router";
+import { useCallback, useMemo, useState } from "react";
+import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { Alert } from "../../../src/lib/alert";
+import { router, useFocusEffect } from "expo-router";
 import {
   UNITS,
   slowestSpeed,
@@ -13,16 +14,19 @@ import { api } from "../../../src/api/client";
 import { useSendCommand, useVillage } from "../../../src/api/hooks";
 import type { MapVillage } from "../../../src/api/types";
 import { useGame } from "../../../src/stores/game";
-import { formatDuration } from "../../../src/components/Countdown";
-import { Button, Card, DisabledReason, Heading, Row } from "../../../src/components/ui";
+import { formatDuration, useNow } from "../../../src/components/Countdown";
+import { Button, Card, DisabledReason, Heading, QueryState, Row } from "../../../src/components/ui";
 import { colors, spacing, UNIT_EMOJI, UNIT_NAMES } from "../../../src/theme";
 
 const KINDS = ["ATTACK", "SUPPORT", "SCOUT"] as const;
 
 export default function RallyScreen() {
   const { activeVillageId, rallyPrefill, setRallyPrefill } = useGame();
-  const { data: village } = useVillage(activeVillageId);
+  const villageQuery = useVillage(activeVillageId);
+  const { data: village } = villageQuery;
   const sendCommand = useSendCommand();
+  const now = useNow();
+  const [checking, setChecking] = useState(false);
 
   const [kind, setKind] = useState<(typeof KINDS)[number]>(rallyPrefill?.kind ?? "ATTACK");
   const [target, setTarget] = useState<MapVillage | null>(
@@ -32,7 +36,7 @@ export default function RallyScreen() {
           name: rallyPrefill.targetName ?? "Target",
           x: rallyPrefill.x ?? 0,
           y: rallyPrefill.y ?? 0,
-          relation: "enemy",
+          relation: rallyPrefill.relation ?? "enemy",
         } as MapVillage)
       : null,
   );
@@ -40,14 +44,37 @@ export default function RallyScreen() {
   const [units, setUnits] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
 
+  // the screen is a hidden tab and stays mounted after first visit, so a new
+  // prefill (map "Attack"/"Support", report "Attack again") must be re-applied
+  // on focus — the useState initializers above only run once
+  useFocusEffect(
+    useCallback(() => {
+      if (!rallyPrefill?.targetVillageId) return;
+      setKind(rallyPrefill.kind ?? "ATTACK");
+      setTarget({
+        id: rallyPrefill.targetVillageId,
+        name: rallyPrefill.targetName ?? "Target",
+        x: rallyPrefill.x ?? 0,
+        y: rallyPrefill.y ?? 0,
+        relation: rallyPrefill.relation ?? "enemy",
+      } as MapVillage);
+      setError(null);
+    }, [rallyPrefill]),
+  );
+
   const unitCounts: UnitCounts = useMemo(() => {
     const out: UnitCounts = {};
     for (const [t, v] of Object.entries(units)) {
       const n = parseInt(v, 10) || 0;
-      if (n > 0) out[t as UnitType] = n;
+      if (n <= 0) continue;
+      // mirror the input-disabling rules: counts typed under another kind must
+      // not ride along in the payload
+      if (kind === "SCOUT" && t !== "SCOUT") continue;
+      if ((UNITS[t as UnitType]?.isNoble ?? false) && kind !== "ATTACK") continue;
+      out[t as UnitType] = n;
     }
     return out;
-  }, [units]);
+  }, [units, kind]);
 
   const lookupCoords = async () => {
     const x = parseInt(coords.x, 10);
@@ -64,7 +91,7 @@ export default function RallyScreen() {
     }
   };
 
-  if (!village) return null;
+  if (!village) return <QueryState query={villageQuery} label="Loading rally point…" />;
 
   const garrison: Record<string, number> = {};
   for (const u of village.units) {
@@ -77,7 +104,7 @@ export default function RallyScreen() {
     target && speed > 0
       ? travelTimeMs({ x: village.x, y: village.y }, { x: target.x, y: target.y }, speed, village.worldSpeed)
       : 0;
-  const arrival = travelMs > 0 ? new Date(Date.now() + travelMs) : null;
+  const arrival = travelMs > 0 ? new Date(now + travelMs) : null;
   const carry = totalCarry(unitCounts);
   const hasUnits = Object.keys(unitCounts).length > 0;
   const nobleSelected = (unitCounts.NOBLE ?? 0) > 0;
@@ -89,6 +116,8 @@ export default function RallyScreen() {
       {
         onSuccess: () => {
           setRallyPrefill(null);
+          setUnits({});
+          setTarget(null);
           router.back();
         },
         onError: (err) => setError(err instanceof Error ? err.message : "Failed to send"),
@@ -96,12 +125,24 @@ export default function RallyScreen() {
     );
   };
 
-  const confirmAndSend = () => {
+  const confirmAndSend = async () => {
     if (!target) return;
+    setChecking(true);
+    setError(null);
+    let current: MapVillage | undefined;
+    try {
+      const view = await api<{ villages: MapVillage[] }>(`/map?x=${target.x}&y=${target.y}&radius=1`);
+      current = view.villages.find((v) => v.id === target.id);
+      if (!current) throw new Error("Target no longer exists. Select it again on the map.");
+      setTarget(current);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not verify target");
+      return;
+    } finally { setChecking(false); }
     const warnings: string[] = [];
     // attacking alliance members needs a confirmation (Doc 03 §5 / Doc 04 §3.3)
-    if (kind === "ATTACK" && target.relation === "alliance") {
-      warnings.push(`${target.name} belongs to YOUR alliance.`);
+    if (kind === "ATTACK" && current.relation === "alliance") {
+      warnings.push(`${current.name} belongs to YOUR alliance.`);
     }
     // night-owl nudge (Doc 04 §3.3): arrival between 23:00–07:00 local
     if (arrival) {
@@ -160,6 +201,7 @@ export default function RallyScreen() {
             <TextInput
               style={{ backgroundColor: colors.cardAlt, color: colors.text, borderRadius: 6, padding: 8, flex: 1, textAlign: "center" }}
               keyboardType="number-pad"
+              accessibilityLabel="Target x coordinate"
               placeholder="x"
               placeholderTextColor={colors.textDim}
               value={coords.x}
@@ -168,6 +210,7 @@ export default function RallyScreen() {
             <TextInput
               style={{ backgroundColor: colors.cardAlt, color: colors.text, borderRadius: 6, padding: 8, flex: 1, textAlign: "center" }}
               keyboardType="number-pad"
+              accessibilityLabel="Target y coordinate"
               placeholder="y"
               placeholderTextColor={colors.textDim}
               value={coords.y}
@@ -194,6 +237,7 @@ export default function RallyScreen() {
               <TextInput
                 style={{ backgroundColor: colors.cardAlt, color: colors.text, borderRadius: 6, width: 64, padding: 6, textAlign: "center" }}
                 keyboardType="number-pad"
+                accessibilityLabel={`${UNIT_NAMES[type]} to send, up to ${available}`}
                 editable={!disabled}
                 placeholder="0"
                 placeholderTextColor={colors.textDim}
@@ -240,8 +284,8 @@ export default function RallyScreen() {
       <Button
         title={`Send ${kind.toLowerCase()}`}
         disabled={!target || !hasUnits}
-        loading={sendCommand.isPending}
-        onPress={confirmAndSend}
+        loading={sendCommand.isPending || checking}
+        onPress={() => void confirmAndSend()}
       />
       {!target && <DisabledReason reason="Pick a target first (map tile or coordinates)" />}
     </ScrollView>

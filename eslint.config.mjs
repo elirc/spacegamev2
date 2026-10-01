@@ -9,6 +9,11 @@ export default tseslint.config(
   {
     ignores: [
       "**/dist/**",
+      "**/dist-ios/**",
+      "**/playwright-report/**",
+      "**/test-results/**",
+      "apps/mobile/android/**",
+      "apps/mobile/ios/**",
       "**/node_modules/**",
       "**/.expo/**",
       "**/.turbo/**",

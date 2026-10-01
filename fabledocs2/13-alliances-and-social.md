@@ -352,7 +352,10 @@ paid in players and store standing.*
 creation cooldown, disband-on-last-leave, support auto-expulsion, mention-only pushes,
 war room arrival-times-only. New: permission matrix as fixture, ops planner, full
 moderation surface, sitting, vacation, webhooks, world-scoped profile reads, Redis-backed
-chat limits (D12).
+chat limits (D12). *The August 2026 fix waves upgraded live v1 substantially — full
+mobile management UI, membership-change socket events, leader succession on account
+deletion, case-insensitive tag uniqueness at the DB — see §8 for the as-built record;
+several v2 requirements above now have working reference implementations.*
 
 ## 5. Common mistakes
 
@@ -407,3 +410,76 @@ chat limits (D12).
       activation-delay attack dodge attempt and the dual-identity `action_log` rows.
 - [ ] One webhook delivered to a real Discord channel from a test alliance, with signature
       verification documented; payload audit confirms no composition or wave data leaks.
+
+## 8. As-built notes (August 2026): the live v1 alliance layer, post-fix-waves
+
+Three fix waves landed on the running v1 codebase this month. This section records what
+the alliance/social layer *actually does now* — both because several v2 requirements
+above gained working reference implementations, and because the bugs fixed are precisely
+the failure classes §5 warns about.
+
+**The full lifecycle is now reachable from the client.** v1's server always had the
+routes; the mobile app finally has the management UI (`apps/mobile/app/(game)/
+alliance.tsx`): applications inbox with accept/decline (officers + leaders),
+invite-by-name, kick, promote/demote, transfer leadership, and leave with confirmation.
+Both invites and applications ride `AllianceInvite` rows expiring after 72 h
+(`INVITE_EXPIRY_HOURS`); joining deletes all of the player's pending rows; kick and
+leave both stamp `allianceJoinCooldownUntil` (+24 h, `REJOIN_COOLDOWN_HOURS`); creation
+honors the 7-day `CREATE_COOLDOWN_DAYS`. The 39/40 double-accept race is closed by a
+`SELECT … FOR UPDATE` on the alliance row in `joinAlliance`
+(`apps/server/src/routes/alliances.ts`) — v1's fix, kept, exactly as §3.1 requires.
+
+**Membership changes now push to live sockets — and ordering matters.** Two events were
+added and are handled by the mobile client (`apps/mobile/src/socket/index.ts`):
+
+| Event | Emitted when | The subtlety |
+|---|---|---|
+| `alliance:kicked` | to the kicked player's **player room**, plus an Expo push ("Removed from alliance") | The subtlety is that the kicked player needs a player-room-addressed event *at all*: the `alliance:member-left` broadcast goes to the alliance room, which they leave the moment `refreshAllianceRoom` runs, so no room broadcast can ever inform them (the emit-before-removal ordering in the route is defensive, not load-bearing — `player:<id>` membership is untouched by the room refresh). Pre-fix, a kicked player's open app rendered a frozen alliance UI (its polls 403'd silently) until an unrelated `/me` refetch. |
+| `alliance:role-changed` | to the whole alliance room after promote/demote/transfer | Without it, the promoted player kept their old role-gated UI, and after a transfer the *old* leader kept leader controls until a refetch. |
+
+The transferable rule: when a mutation *removes* someone from the room that would have
+told them about it, they need a personally-addressed event — a room broadcast can never
+reach the person the mutation just evicted, no matter how you order it. This is a
+live-code instance of §5's "leaking through secondary surfaces," inverted — here the
+risk was *losing* the notification, not leaking it.
+
+**Account deletion now settles its politics.** `DELETE /account`
+(`apps/server/src/routes/misc.ts`) walks every player of the user, in one `gameTx`:
+
+1. **Ghost-support deletion, ordered before barbarianization.** Support-stack ownership
+   is *derived* (`supportFromVillage.playerId`), so the player's stacks garrisoned
+   elsewhere MUST be deleted while `playerId` is still set — afterwards the filter
+   matches nothing and the stacks sit in allies' villages forever as unrecallable ghost
+   defense. In-flight `SUPPORT` commands are cancelled (they would recreate the stacks
+   on arrival); attacks/returns resolve normally and disband at the barbarian home.
+2. **Succession or disband.** A departing `LEADER` with members remaining promotes a
+   successor — officers first, then highest points, player-id as the deterministic
+   tiebreak; a sole member's alliance is disbanded (invites, messages, row deleted).
+   The v2 rule "exactly one LEADER per alliance at all times" (§3.1) is thus enforced
+   on the deletion path too, which the original code forgot.
+3. **Cleanup that stops dangling state**: the player's pending `AllianceInvite` rows
+   are deleted, the player row is anonymized, and live sockets are disconnected in
+   **every** world (`disconnectPlayerSockets`) so the handshake's ban check takes
+   effect immediately.
+
+**Tag uniqueness is now the database's job.** Migration `ci_unique_names` adds
+functional unique indexes `("worldId", lower("tag"))` on `Alliance` (and
+`("worldId", lower("name"))` on `Player`). The route's `mode: "insensitive"` pre-check
+runs outside the insert's serialization point, so two concurrent creates of `[TAG]` and
+`[tag]` could both commit — visual impersonation, the exact GAP §3.6's filter aims at
+from the other side. `P2002` on a target containing `tag` maps to `TAG_TAKEN`. Lesson
+for §5's list: *a read-then-write uniqueness check is a race; only a constraint is a
+guarantee* — the same "constraint parity" rule as [18 §4.3](18-build-order-and-curriculum.md).
+
+**Post-commit job scheduling is fail-soft.** Kick/leave expulsion `RETURN` commands are
+created in the transaction but their BullMQ jobs are scheduled after commit; a Redis
+failure there logs (`expel scheduling failed; reconcile will recover`) instead of
+returning a 500 for a kick that *did* commit. The reconcile sweep resolves the overdue
+command within ~60 s. v2's equivalent is R5's outbox — but the interim rule stands: a
+post-commit side-effect failure must never masquerade as a failed mutation.
+
+**Still open in v1** (and unchanged as v2 requirements): the chat rate limit is
+in-process (`makeRateLimiter(5, 10_000)` in `routes/alliances.ts` — the ×N-instances
+bug §3.3 bans; D12 stands), the war room caps at the soonest 100 incoming rows (a
+triage view, not an archive), and there is no moderation queue, sitting, vacation, or
+webhook surface — those remain v2 net-new.

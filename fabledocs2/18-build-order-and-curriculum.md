@@ -155,7 +155,9 @@ Track these per engineer; each is "earned" by shipping the cited gate, not by re
 
 Every doc's §6 exercises, by module: M0 → 01, 03; M1 → 04, 05, 06; M2 → 07, 09;
 M3 → 08 (all five are mandatory); M4 → 10, 11, 12; M5 → 02, 13, 14; M6 → 15, 16, 17.
-Exercises marked mandatory in their doc are gate inputs, not homework.
+Exercises marked mandatory in their doc are gate inputs, not homework. The §9 fix-wave
+case studies below slot into this index per their module tags — the two marked
+mandatory join the M0 inoculation set.
 
 ### 4.3 Review rubric (what the senior checks on a junior's PR — and what a solo junior self-checks)
 
@@ -243,3 +245,75 @@ bought installs tell you your D1 retention; 300 veterans tell you whether the ga
       launch world's infrastructure, not a staging lookalike.
 - [ ] `fabledocs3/` does not need to exist. If it someday does, its 01 will be this
       build's postmortem — write code you'll enjoy auditing.
+
+## 9. The August 2026 fix waves as curriculum
+
+Three fix waves (~60 fixes — every rules-level fix shipped with a test; the
+process/infra fixes were verified live, one by forced-deadlock reproduction)
+landed on the running v1 codebase this month. They are the best teaching material this
+project has produced since the v1 postmortem, because every one is a *real* bug in
+*this* codebase with the diff, the test, and the lesson sitting in git. Each exercise
+below names its module and the doc that owns the deeper story. Do them against the
+actual `apps/server` / `apps/mobile` code — reproduction first, then read the fix.
+
+1. **Find the dead retry branch** (M2, mandatory — [15 §16.3](15-security-and-anticheat.md)).
+   Check out the pre-wave `gameTx` in `apps/server/src/lib/prisma.ts` (it retried only
+   top-level `P2034`). Force a real deadlock: two transactions taking raw
+   `SELECT … FOR UPDATE` on two village rows in opposite orders. Observe the error that
+   actually arrives — `P2010` with the Postgres code buried in `meta.code` — and that
+   the retry never fires. Now write the test *first*, then the unwrapping fix. Lesson:
+   error-classification code is untested until a test manufactures the real error.
+2. **Make a poisoned timer survivable** (M3 — [17 §19.2](17-observability-and-operations.md)).
+   In a dev world, hand-corrupt one overdue command so its handler throws
+   deterministically, then run the pre-isolation `resolveOverdue` and watch one item
+   kill the entire safety net — ordered-by-due-time, it is first on *every* sweep.
+   Re-run against current code; confirm the sweep logs, skips, continues, and does not
+   count the failure as progress. Lesson: a recovery loop's unit of failure must be the
+   item, never the sweep — and "failures ≠ progress" is what keeps the boot drain from
+   spinning.
+3. **Close the lopsided-offer channel — on paper first** (M5 — [14 §8.2](14-market-events-economy.md)).
+   Given the send cap alone, design the cheapest laundering scheme through 3:1 offers
+   (the answer is in 14 §8.2 — don't peek). Then spec the counter-rule precisely
+   enough that balanced trades stay free, and compare with the shipped
+   net-imbalance rule in `services/market.ts`, including *why* it locks the payer's
+   Player row. Lesson: closing one transfer channel re-arms its twin unless all
+   channels share one metered budget.
+4. **Steal troops with a recall button** (M5 — [15 §16.1](15-security-and-anticheat.md)).
+   On pre-wave code: capture a village that has support stationed elsewhere, then
+   recall that support as the conqueror. Explain the root cause in one sentence
+   (ownership *derived* via `supportFromVillage.playerId`) and enumerate every other
+   place derived ownership bites (account deletion's ghost support is the second one
+   the waves found). Lesson: every derived relationship is an invariant someone must
+   own on *every* mutation of its base.
+5. **Spoof the leftmost hop** (M6 — [15 §16.2](15-security-and-anticheat.md)). With
+   `TRUST_PROXY` on, drive the socket-handshake limiter with forged
+   `X-Forwarded-For` headers: first bypass it (fresh fake IP per connect), then starve
+   a victim's bucket, against a naive leftmost-hop reading. Fix by taking the
+   rightmost hop and explain why that one — and only that one — is trustworthy behind
+   an appending proxy.
+6. **Kill the API with a shared connection** (M6, mandatory —
+   [17 §19.1](17-observability-and-operations.md)). Point the rate limiter at BullMQ's
+   `maxRetriesPerRequest: null` connection, stop Redis, and watch every route —
+   including `/health` — hang forever. Then split the connection (fail-fast +
+   `skipOnError`) and watch the same outage become a non-event. Lesson: availability
+   isolation is a *connection-config* property, and health checks may not share a
+   failure domain with optional dependencies.
+7. **Emit before you evict** (M4 — [13 §8](13-alliances-and-social.md)). Reorder the
+   kick route so `refreshAllianceRoom` runs before the `alliance:kicked` emit; observe
+   the kicked client's frozen UI. Restore the order and write the socket test that
+   pins it. Lesson: when a mutation changes room membership, the emit-vs-eviction
+   order is part of the contract, not an implementation detail.
+8. **Break idempotency with a crash window** (M3 — [14 §8.4](14-market-events-economy.md)).
+   In `handleEventStart`'s pre-wave shape (claim commits, then baselines), inject a
+   crash between the two and show the sprint is permanently unrepairable — the
+   idempotency check itself blocks the retry from fixing it. Lesson: an atomic claim
+   only confers idempotency on what commits *with* it; this is the single most common
+   way "idempotent" handlers aren't.
+
+**Why these are curriculum and not trivia.** Each maps to a skills-ledger row (§4.1):
+1 and 8 are "distributed scheduling & idempotency" evidence; 2 and 6 are "operations
+literacy"; 3 and 4 are "security mindset"; 5 is threat-model discipline; 7 is "mobile
+state & timing." And collectively they teach the wave-3 method itself — adversarial
+verification with live reproduction as the standard of proof
+([16 §18.3](16-testing-strategy.md)) — which is the review posture §4.3 asks the senior
+to bring to every PR.

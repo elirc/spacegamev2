@@ -23,7 +23,7 @@ import {
   createOffer,
   sendResources,
 } from "../services/market";
-import { eventStandings } from "../services/events";
+import { eventStandings, seedSprintBaselines } from "../services/events";
 import { spawnPlayerVillage } from "../services/worldgen";
 import { recomputePoints } from "../services/construction";
 import { parse, sendError } from "./helpers";
@@ -105,6 +105,8 @@ export function communityRoutes(app: FastifyInstance) {
             playerName: player.name,
           });
           await recomputePoints(village.id, tx);
+          // a sprint that is already running must include the newcomer
+          await seedSprintBaselines(tx, world.id, player.id);
           return player;
         });
       // spawn-tile collisions re-roll; deterministic uniques map to GameErrors
@@ -126,7 +128,7 @@ export function communityRoutes(app: FastifyInstance) {
       }
       await prisma.user.update({ where: { id: req.userId }, data: { lastWorldId: world.id } });
       // live sockets still carry the old world's rooms/identity
-      disconnectPlayerSockets(req.playerId);
+      if (!req.headers["x-world-id"]) disconnectPlayerSockets(req.playerId);
       return reply.code(201).send({ player: { id: player.id, name: player.name, worldId: world.id } });
     } catch (err) {
       return sendError(reply, err);
@@ -144,8 +146,8 @@ export function communityRoutes(app: FastifyInstance) {
       // Force live sockets to reconnect: the handshake re-derives
       // playerId/world/alliance rooms from lastWorldId, otherwise the client
       // keeps receiving the old world's events until the next reconnect.
-      disconnectPlayerSockets(req.playerId);
-      return reply.send({ ok: true });
+      if (!req.headers["x-world-id"]) disconnectPlayerSockets(req.playerId);
+      return reply.send({ ok: true, player: { id: member.id, worldId: member.worldId } });
     } catch (err) {
       return sendError(reply, err);
     }
@@ -199,6 +201,7 @@ export function communityRoutes(app: FastifyInstance) {
           ask: body.ask,
         }),
       );
+      emitToWorld(req.worldId, "market:changed", {});
       return reply.code(201).send({ offer });
     } catch (err) {
       return sendError(reply, err);
@@ -266,6 +269,7 @@ export function communityRoutes(app: FastifyInstance) {
   app.delete<{ Params: { offerId: string } }>("/market/offers/:offerId", async (req, reply) => {
     try {
       await gameTx((tx) => cancelOffer(tx, req.params.offerId, req.playerId));
+      emitToWorld(req.worldId, "market:changed", {});
       return reply.send({ ok: true });
     } catch (err) {
       return sendError(reply, err);
@@ -279,6 +283,7 @@ export function communityRoutes(app: FastifyInstance) {
         acceptOffer(tx, { playerId: req.playerId, offerId: req.params.offerId, villageId: body.villageId }),
       );
       // Post-commit: scheduling failures are recovered by the reconcile sweep
+      emitToWorld(req.worldId, "market:changed", {});
       await Promise.all([
         scheduleGameJob("trade.arrive", result.payment.shipment.id, result.payment.delayMs),
         scheduleGameJob("trade.arrive", result.goods.shipment.id, result.goods.delayMs),
@@ -328,8 +333,8 @@ export function communityRoutes(app: FastifyInstance) {
             });
             if (own) {
               myScore =
-                event.type === "POINTS_SPRINT"
-                  ? Math.max(0, (me?.points ?? 0) - own.baseline)
+                event.type === "POINTS_SPRINT" && event.status !== "FINISHED"
+                  ? Math.max(0, (me?.points ?? 0) - own.baseline - ((await prisma.pointChange.aggregate({ where: { playerId: req.playerId, occurredAt: { gte: event.endsAt } }, _sum: { delta: true } }))._sum.delta ?? 0))
                   : own.score;
             }
           }

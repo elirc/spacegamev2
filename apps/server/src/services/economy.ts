@@ -188,6 +188,59 @@ export async function peekVillage(villageId: string, db: Tx): Promise<SettledVil
 }
 
 /**
+ * Batched peek: 3 queries total for N villages instead of 3 per village.
+ * Same read-only settlement math as peekVillage. Missing ids are simply
+ * absent from the result — callers decide whether that's an error.
+ */
+export async function peekVillages(villageIds: string[], db: Tx): Promise<SettledVillage[]> {
+  if (villageIds.length === 0) return [];
+  const villages = await db.village.findMany({
+    where: { id: { in: villageIds } },
+    select: {
+      id: true, worldId: true, playerId: true, name: true, x: true, y: true,
+      points: true, loyalty: true, loyaltyUpdatedAt: true,
+      wood: true, clay: true, iron: true, resourcesUpdatedAt: true,
+    },
+  });
+  const worldIds = [...new Set(villages.map((v) => v.worldId))];
+  const [worlds, buildings] = await Promise.all([
+    db.world.findMany({ where: { id: { in: worldIds } }, select: { id: true, speed: true } }),
+    db.building.findMany({
+      where: { villageId: { in: villageIds } },
+      select: { villageId: true, type: true, level: true },
+    }),
+  ]);
+  const speedByWorld = new Map(worlds.map((w) => [w.id, w.speed]));
+  const buildingsByVillage = new Map<string, Array<{ type: string; level: number }>>();
+  for (const b of buildings) {
+    const list = buildingsByVillage.get(b.villageId) ?? [];
+    list.push(b);
+    buildingsByVillage.set(b.villageId, list);
+  }
+  return villages.map((village) => {
+    const speed = speedByWorld.get(village.worldId) ?? 1;
+    const levels = buildingLevels(buildingsByVillage.get(village.id) ?? []);
+    const s = computeSettlement(village, speed, levels);
+    return {
+      id: village.id,
+      worldId: village.worldId,
+      playerId: village.playerId,
+      name: village.name,
+      x: village.x,
+      y: village.y,
+      points: village.points,
+      loyalty: s.loyalty,
+      wood: s.wood,
+      clay: s.clay,
+      iron: s.iron,
+      resourcesUpdatedAt: s.at,
+      worldSpeed: speed,
+      buildings: levels,
+    };
+  });
+}
+
+/**
  * Settle, verify affordability, then decrement — the only way resources are
  * ever spent (Doc 01 §10.1). Callers must already be inside gameTx.
  */

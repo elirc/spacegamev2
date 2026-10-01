@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Alert, ScrollView, Switch, Text, TextInput, View } from "react-native";
+import { ScrollView, Switch, Text, TextInput, View } from "react-native";
+import { Alert } from "../../src/lib/alert";
 import { router } from "expo-router";
 import { COIN_COST } from "@warband/shared";
 import {
@@ -16,11 +17,12 @@ import { api } from "../../src/api/client";
 import { useSession } from "../../src/stores/session";
 import { useGame } from "../../src/stores/game";
 import { Countdown } from "../../src/components/Countdown";
-import { Button, Card, Heading, Row } from "../../src/components/ui";
+import { Button, Card, ErrorNotice, Heading, QueryState, Row } from "../../src/components/ui";
 import { colors, spacing } from "../../src/theme";
 
 export default function ProfileScreen() {
-  const { data: me } = useMe();
+  const meQuery = useMe();
+  const { data: me } = meQuery;
   const { activeVillageId } = useGame();
   const { data: village } = useVillage(activeVillageId);
   const { data: profile } = usePlayerProfile(me?.id ?? null);
@@ -30,11 +32,9 @@ export default function ProfileScreen() {
   const shareAttacks = useShareAttacks();
   const mintCoin = useMintCoin(activeVillageId);
   const logout = useSession((s) => s.logout);
-  const resetGame = useGame((s) => s.reset);
   const [joinName, setJoinName] = useState("");
-  const [error, setError] = useState<string | null>(null);
 
-  if (!me) return null;
+  if (!me) return <QueryState query={meQuery} label="Loading profile…" />;
   const hasAcademy = (village?.buildings.ACADEMY ?? 0) >= 1;
   const worlds = worldsData?.worlds ?? [];
 
@@ -90,6 +90,7 @@ export default function ProfileScreen() {
 
       <Card>
         <Heading>👑 Conquest</Heading>
+        <ErrorNotice error={mintCoin.error} />
         <Row style={{ marginBottom: 4 }}>
           <Text style={{ color: colors.textDim }}>Gold coins minted</Text>
           <Text style={{ color: colors.text }}>{me.coinsMinted}</Text>
@@ -115,7 +116,7 @@ export default function ProfileScreen() {
 
       <Card>
         <Heading>🌍 Worlds</Heading>
-        {error ? <Text style={{ color: colors.red, marginBottom: spacing.sm }}>{error}</Text> : null}
+        <ErrorNotice error={joinWorld.error ?? switchWorld.error} />
         {worlds.map((w) => (
           <Row key={w.id} style={{ marginBottom: spacing.sm }}>
             <View style={{ flex: 1 }}>
@@ -130,12 +131,11 @@ export default function ProfileScreen() {
               <Button
                 title="Switch"
                 loading={switchWorld.isPending}
-                onPress={() => {
-                  resetGame();
-                  switchWorld.mutate(w.id);
-                }}
+                onPress={() => switchWorld.mutate(w.id)}
               />
             )}
+            {!w.joined && w.status === "OPEN" && <Button title={`Join ${w.name}`} disabled={joinName.trim().length < 3} loading={joinWorld.isPending}
+              onPress={() => joinWorld.mutate({ worldId: w.id, playerName: joinName.trim() })} />}
           </Row>
         ))}
         {worlds.some((w) => !w.joined && w.status === "OPEN") && (
@@ -145,6 +145,7 @@ export default function ProfileScreen() {
             </Text>
             <Row style={{ gap: spacing.sm }}>
               <TextInput
+                accessibilityLabel="Commander name for the selected new world"
                 style={{
                   backgroundColor: colors.cardAlt,
                   color: colors.text,
@@ -156,21 +157,6 @@ export default function ProfileScreen() {
                 placeholderTextColor={colors.textDim}
                 value={joinName}
                 onChangeText={setJoinName}
-              />
-              <Button
-                title="Join"
-                disabled={joinName.length < 3}
-                loading={joinWorld.isPending}
-                onPress={() => {
-                  setError(null);
-                  const target = worlds.find((w) => !w.joined && w.status === "OPEN");
-                  if (!target) return;
-                  resetGame();
-                  joinWorld.mutate(
-                    { worldId: target.id, playerName: joinName },
-                    { onError: (e) => setError(e instanceof Error ? e.message : "Failed") },
-                  );
-                }}
               />
             </Row>
           </View>
@@ -186,6 +172,8 @@ export default function ProfileScreen() {
             </Text>
           </View>
           <Switch
+            accessibilityLabel="Share incoming attacks with your alliance"
+            disabled={shareAttacks.isPending}
             value={me.shareIncomingAttacks}
             onValueChange={(v) => shareAttacks.mutate(v)}
             trackColor={{ true: colors.blue, false: colors.border }}
@@ -200,6 +188,7 @@ export default function ProfileScreen() {
           router.replace("/(auth)/login");
         }}
       />
+      <View style={{ marginTop: spacing.md }}><Button title="Warband field guide" onPress={() => router.push("/(game)/guide")} /></View>
       <View style={{ marginTop: spacing.md }}>
         <Button title="Delete account" danger onPress={confirmDelete} />
       </View>

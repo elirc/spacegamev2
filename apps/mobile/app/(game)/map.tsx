@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Modal, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { router } from "expo-router";
 import { UNITS, distance, travelTimeMs, type UnitType } from "@warband/shared";
-import { useMap, useVillage } from "../../src/api/hooks";
+import { useMap, useMe, useVillage } from "../../src/api/hooks";
 import type { MapVillage } from "../../src/api/types";
 import { useGame } from "../../src/stores/game";
 import { Button, Card, Heading, Row } from "../../src/components/ui";
@@ -23,13 +23,14 @@ const tileColor = (relation: MapVillage["relation"] | null) => {
 export default function MapScreen() {
   const { activeVillageId, setRallyPrefill } = useGame();
   const { data: home } = useVillage(activeVillageId);
+  const { data: me } = useMe();
   const [center, setCenter] = useState<{ x: number; y: number } | null>(null);
   const [gotoText, setGotoText] = useState("");
   const [selected, setSelected] = useState<MapVillage | null>(null);
 
   const cx = center?.x ?? home?.x ?? 250;
   const cy = center?.y ?? home?.y ?? 250;
-  const { data } = useMap(cx, cy, 8);
+  const { data, error, refetch } = useMap(cx, cy, 8);
 
   const byCoord = useMemo(() => {
     const m = new Map<string, MapVillage>();
@@ -38,11 +39,14 @@ export default function MapScreen() {
   }, [data]);
 
   const half = Math.floor(VIEW / 2);
-  const pan = (dx: number, dy: number) => setCenter({ x: cx + dx, y: cy + dy });
+  // server mapQuerySchema bounds coordinates to 0..1000 — clamp so panning to
+  // the edge keeps working instead of 400ing
+  const clamp = (n: number) => Math.max(0, Math.min((me?.world.size ?? 500) - 1, n));
+  const pan = (dx: number, dy: number) => setCenter({ x: clamp(cx + dx), y: clamp(cy + dy) });
 
   const goTo = () => {
     const m = gotoText.match(/(\d+)[|,:\s]+(\d+)/);
-    if (m) setCenter({ x: parseInt(m[1], 10), y: parseInt(m[2], 10) });
+    if (m) setCenter({ x: clamp(parseInt(m[1], 10)), y: clamp(parseInt(m[2], 10)) });
   };
 
   const prefillRally = (kind: "ATTACK" | "SUPPORT" | "SCOUT") => {
@@ -53,15 +57,17 @@ export default function MapScreen() {
       x: selected.x,
       y: selected.y,
       kind,
+      relation: selected.relation,
     });
     setSelected(null);
     router.push("/(game)/village/rally");
   };
 
   return (
-    <View style={{ flex: 1, padding: spacing.md }}>
+    <ScrollView contentContainerStyle={{ padding: spacing.md }}>
       <Row style={{ marginBottom: spacing.sm, gap: spacing.sm }}>
         <TextInput
+          accessibilityLabel="Map coordinates x and y"
           style={{ backgroundColor: colors.card, color: colors.text, borderRadius: 8, padding: 8, flex: 1 }}
           placeholder="Go to x|y"
           placeholderTextColor={colors.textDim}
@@ -72,8 +78,17 @@ export default function MapScreen() {
         <Button title="Go" onPress={goTo} />
       </Row>
 
+      {error ? (
+        <Row style={{ marginBottom: spacing.sm }}>
+          <Text style={{ color: colors.red, fontSize: 12, flex: 1 }}>
+            Map failed to load{error instanceof Error ? `: ${error.message}` : ""}
+          </Text>
+          <Button title="Retry" onPress={() => void refetch()} />
+        </Row>
+      ) : null}
+
       {/* grid */}
-      <View style={{ aspectRatio: 1, width: "100%" }}>
+      <View style={{ aspectRatio: 1, width: "100%", maxWidth: 520, alignSelf: "center" }}>
         {Array.from({ length: VIEW }, (_, row) => (
           <View key={row} style={{ flexDirection: "row", flex: 1 }}>
             {Array.from({ length: VIEW }, (_, col) => {
@@ -82,6 +97,9 @@ export default function MapScreen() {
               const v = byCoord.get(`${x},${y}`) ?? null;
               return (
                 <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={v ? `${v.name}, ${v.relation}, coordinates ${x}, ${y}` : `Empty tile ${x}, ${y}`}
+                  accessible={!!v}
                   key={col}
                   onPress={() => v && setSelected(v)}
                   style={{
@@ -103,15 +121,15 @@ export default function MapScreen() {
 
       {/* pan buttons */}
       <View style={{ alignItems: "center", marginTop: spacing.sm }}>
-        <Button title="▲" onPress={() => pan(0, -5)} />
+        <Button title="▲" accessibilityLabel="Pan map north" onPress={() => pan(0, -5)} />
         <Row style={{ gap: spacing.xl, marginVertical: spacing.xs }}>
-          <Button title="◀" onPress={() => pan(-5, 0)} />
+          <Button title="◀" accessibilityLabel="Pan map west" onPress={() => pan(-5, 0)} />
           <Text style={{ color: colors.textDim, fontVariant: ["tabular-nums"] }}>
             ({cx}|{cy})
           </Text>
-          <Button title="▶" onPress={() => pan(5, 0)} />
+          <Button title="▶" accessibilityLabel="Pan map east" onPress={() => pan(5, 0)} />
         </Row>
-        <Button title="▼" onPress={() => pan(0, 5)} />
+        <Button title="▼" accessibilityLabel="Pan map south" onPress={() => pan(0, 5)} />
       </View>
 
       {/* tile sheet (Doc 04 §3.2) */}
@@ -170,6 +188,6 @@ export default function MapScreen() {
           )}
         </View>
       </Modal>
-    </View>
+    </ScrollView>
   );
 }

@@ -80,8 +80,8 @@ export const recallSupportSchema = z.object({
 
 export const mapQuerySchema = z.object({
   // max world size is 1000 (adminCreateWorldSchema) — bound the coordinates too
-  x: z.coerce.number().int().min(0).max(10_000),
-  y: z.coerce.number().int().min(0).max(10_000),
+  x: z.coerce.number().int().min(0).max(1000),
+  y: z.coerce.number().int().min(0).max(1000),
   radius: z.coerce.number().int().min(1).max(15).default(8),
 });
 
@@ -178,16 +178,28 @@ export const adminCreateWorldSchema = z.object({
 // ── Admin (Doc 05 §4) ────────────────────────────────────────────────────────
 
 export const adminBanSchema = z.object({ playerId: z.string().uuid(), reason: z.string().max(500) });
-export const adminRenameSchema = z.object({
-  kind: z.enum(["village", "player", "alliance"]),
-  id: z.string().uuid(),
-  name: z.string().min(2).max(30),
-});
+export const adminRenameSchema = z
+  .object({
+    kind: z.enum(["village", "player", "alliance"]),
+    id: z.string().uuid(),
+    name: z.string().min(2).max(30),
+  })
+  .superRefine((val, ctx) => {
+    // player renames must obey the same anti-impersonation rules as registration
+    if (val.kind === "player" && !playerNameSchema.safeParse(val.name).success) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["name"],
+        message: "Player names: 3-20 chars, letters/digits/underscore, single spaces only",
+      });
+    }
+  });
 export const adminResourceAdjustSchema = z.object({
   villageId: z.string().uuid(),
-  wood: z.number(),
-  clay: z.number(),
-  iron: z.number(),
+  // negative = deduction, but always finite whole numbers
+  wood: z.number().int().min(-1_000_000_000).max(1_000_000_000),
+  clay: z.number().int().min(-1_000_000_000).max(1_000_000_000),
+  iron: z.number().int().min(-1_000_000_000).max(1_000_000_000),
   reason: z.string().max(500),
 });
 export const adminBroadcastSchema = z.object({ title: z.string().max(100), body: z.string().max(2000) });

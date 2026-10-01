@@ -62,6 +62,9 @@ describe("socket event mapping", () => {
       "alliance:joined",
       "alliance:village-lost",
       "alliance:village-captured",
+      // kick + role management
+      "alliance:kicked",
+      "alliance:role-changed",
     ]) {
       expect(handlers.has(event), `missing handler for ${event}`).toBe(true);
     }
@@ -78,6 +81,23 @@ describe("socket event mapping", () => {
     expect(keys).toContainEqual(["me"]);
     expect(keys).toContainEqual(["alliance"]);
     expect(keys).toContainEqual(["invites"]);
+  });
+
+  it("alliance:kicked refreshes everything alliance-scoped plus identity", () => {
+    handlers.get("alliance:kicked")!({ allianceId: "a1" });
+    const keys = invalidatedKeys();
+    expect(keys).toContainEqual(["me"]);
+    expect(keys).toContainEqual(["alliance"]);
+    expect(keys).toContainEqual(["alliance-messages"]);
+    expect(keys).toContainEqual(["war-room"]);
+    expect(keys).toContainEqual(["invites"]);
+  });
+
+  it("alliance:role-changed refreshes roster + identity (role gates actions)", () => {
+    handlers.get("alliance:role-changed")!({ playerId: "p", role: "ELDER" });
+    const keys = invalidatedKeys();
+    expect(keys).toContainEqual(["alliance"]);
+    expect(keys).toContainEqual(["me"]);
   });
 
   it("world:message refreshes world chat", () => {
@@ -98,6 +118,6 @@ describe("socket event mapping", () => {
     useSession.setState({ accessToken: "A2" });
     connectSocket(qc); // second call with an existing socket
     expect(vi.mocked(io).mock.calls.length).toBe(callsBefore); // no new socket
-    expect(fakeSocket.auth).toEqual({ token: "A2" });
+    expect(fakeSocket.auth).toEqual({ token: "A2", worldId: null });
   });
 });

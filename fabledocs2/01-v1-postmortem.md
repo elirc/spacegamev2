@@ -3,6 +3,8 @@
 **Status:** case study, findings normative. **Governs:** the KEEP/REDO verdicts cited across the pack.
 **Sources:** the v1 codebase as of July 2026, [`../fabledocs/readme.md`](../fabledocs/readme.md),
 [`../fabledocs/anticheat.md`](../fabledocs/anticheat.md), and a fresh line-level audit for this pack.
+**Addendum:** §5 records the August 2026 hardening waves, which moved the baseline this
+postmortem judges. Findings below describe the July snapshot; §5 says what has changed since.
 
 ---
 
@@ -31,6 +33,9 @@ dupe races are closed and regression-tested. The failures are structural, and th
 | Single-instance assumptions | 6 findings | "One process, three roles" leaked everywhere | R0 honesty rule, D12 |
 | Mixed concerns | 5 findings | Rules smeared into a 350-line worker function | D7 — all decisions in `packages/rules` |
 | Test/ops blind spots | 6 findings | No CI; infra-less runs vacuously green | D14, [16](16-testing-strategy.md), [04](04-monorepo-and-tooling.md) |
+
+*(August 2026: several individual findings have since been fixed in the v1 tree — §5 has
+the item-by-item status. The six cluster verdicts, which are architectural, all stand.)*
 
 ## 3. KEEP — designs that earned their place in v2
 
@@ -268,7 +273,105 @@ alliance names. → [15](15-security-and-anticheat.md).
 1000-attack load test, run by hand only. → [16](16-testing-strategy.md) wires it into the
 weekly suite with pass thresholds.
 
-## 5. The lessons, distilled
+## 5. Addendum (August 2026): the baseline has moved
+
+Three fix waves landed in v1's tree in August 2026 — roughly sixty fixes, all tested green,
+the third wave verified by adversarial review agents (one finding confirmed by live
+reproduction against the running server). This postmortem's findings audit the July
+snapshot; a reader comparing them against today's code will find several already patched
+*in place*. The addendum exists so the pack stays falsifiable: what changed, what it does
+to the verdicts, and what it deliberately did not touch.
+
+### 5.1 Findings whose status changed
+
+| Finding | August 2026 status |
+|---|---|
+| **F1** | *Sharper, not fixed.* Wave 3 discovered `gameTx`'s deadlock retry was **dead code**: Prisma 6 wraps raw-SQL failures as `P2010` with the Postgres SQLSTATE buried in `meta.code`, and every row lock in the codebase is raw `SELECT … FOR UPDATE` — so the retry matcher never fired for the exact class it was written for (`lib/prisma.ts` now unwraps `meta.code` and retries). Consequence: the luck re-roll F1 describes was *unreachable* until August and is reachable now. The v2 answer (D7 — pure retry-safe callbacks) is unchanged and more urgent. |
+| **F14** | *Partial.* The global `@fastify/rate-limit` store moved to Redis on a **dedicated fail-fast connection** with `skipOnError` (`app.ts`, `lib/redis.ts`) — sharing BullMQ's `maxRetriesPerRequest: null` connection had meant a Redis outage hung every HTTP request, including `/health`. The command limiter (`routes/commands.ts:14`) and chat limiters (`lib/moderation.ts`) are still per-process Maps. |
+| **F17** | *Partial.* Still in-process rather than Redis, but the global-wipe eviction is gone (expired-entries-only, `lib/push.ts:41-46`), and the pipeline now inspects Expo tickets and prunes `DeviceNotRegistered` tokens. |
+| **F22** | *Fixed in place.* `GET /villages` is batched to ~10 queries **total** for N villages (`villageViews` in `routes/villages.ts` + `peekVillages` in `services/economy.ts`; was ~13 per village — §4.5's "~11" undercounted — the single largest steady-state DB load). `/build-options` is 1 query; the REST auth preHandler and the socket handshake are 1 query each. v2's batched read path (03 §16) is now specced from a working reference. |
+| **F23** | *Fixed in place.* `.github/workflows/ci.yml` exists and runs the suite against real Postgres 16 + Redis 7 service containers on pushes to `main` and every PR — which also blunts F24's worst face (a suite skipping itself in CI). It is one job — v2's staged pipeline with gates ([04 §3.10](04-monorepo-and-tooling.md)) still supersedes it. |
+| **F25** | *Partial.* `apps/mobile/tests/` now holds real suites (`client.test.ts`, `session.test.ts`, `socket.test.ts`), and the client estimates server-clock skew from the HTTP `Date` header with latency compensation (`+rtt/2`, samples with rtt > 5 s discarded, best-rtt preferred in a 5-minute window — `src/api/clock.ts`). D13's minimum-RTT design is now prefigured in v1. |
+| **F28** | *Partial.* Numeric env vars (`PORT`, `WORLD_SPEED`, `WORLD_SIZE`) fail fast on NaN at boot (`lib/env.ts`). Dev fallbacks for URLs/secrets remain. |
+
+### 5.2 Hardening beyond the findings list
+
+Fixes with no July F-number, grouped; each is a real behavior change a v2 engineer should
+know exists in the reference tree:
+
+- **Game-rule closures** (now folded into [02-product-spec.md](02-product-spec.md) as v2
+  spec): self-attacks rejected at send time with `BAD_TARGET` (a lossless merchant-free
+  self-loot transfer that bypassed the anti-pushing cap); an `ATTACK` landing on a village
+  the attacker captured mid-flight bounces home without battle (`SYSTEM` report kind
+  `attack-bounced`); accepted market offers charge their **net imbalance** against the same
+  24 h `DIRECT_SEND_DAILY_CAP` (`services/market.ts`); the direct-send cap check row-locks
+  the sender's `Player`, making it atomic across all the sender's villages.
+- **Conquest correctness:** capturing a village deletes the support it had stationed
+  elsewhere and cancels its in-flight `SUPPORT` commands — support ownership is derived
+  via `supportFromVillage.playerId`, so the conqueror could previously *steal the old
+  owner's troops by recalling them*; the loser's points are re-summed on capture
+  (`recomputePlayerPoints`); defenders receive a full `BATTLE` report even when captured,
+  plus the `CONQUEST` notice, with exactly one push.
+- **Lifecycle cascades:** account deletion promotes an alliance successor (officers first,
+  then points) or disbands a sole-member alliance, deletes the player's support stationed
+  elsewhere, removes dangling invites, and disconnects their sockets in every world
+  (`routes/misc.ts`); rim respawns are savepoint-isolated and retried 3× on transient
+  errors (a single attempt could permanently strand a rimmed player with zero villages).
+- **Reliability:** the reconcile sweep has per-item error isolation (one poisoned row no
+  longer kills the sweep — or boot); the BullMQ `Worker` has an `error` listener (an
+  unhandled error event killed the combined api+worker process on a Redis blip); graceful
+  shutdown on SIGTERM/SIGINT; post-commit scheduling failures are logged, not 500s; admin
+  audit rows commit in the same transaction as the action they record; tutorial rewards
+  run inside a Postgres `SAVEPOINT` so a reward bug cannot abort the caller's transaction;
+  world-event start is transactional and mid-`POINTS_SPRINT` joiners get baseline rows
+  (`seedSprintBaselines`).
+- **Schema trust (the first case-insensitive uniqueness constraints in v1's tree):**
+  functional unique indexes on `lower(name)`/`lower(tag)` for player names and alliance
+  tags (migration `ci_unique_names`) — the app-level `mode: "insensitive"` pre-checks
+  raced outside the insert transaction. (F11's CHECK/enum/FK gaps are untouched.)
+- **Performance:** new indexes `Player.allianceId` and
+  `TradeShipment(fromVillageId, kind, departedAt)` (migration
+  `perf_indexes_alliance_shipment`); boot reconcile bulk-schedules via `addBulk` in
+  chunks of 500; worldgen probes a whole candidate box in one range query; hourly bounded
+  retention pruning (reports > 30 d, resolved/cancelled commands > 7 d, `DONE` shipments
+  > 25 h, ≤ 5000 rows per sweep); the war room caps at 100 rows; `/me` reads without a
+  transaction.
+- **Socket/security:** the handshake rate limit keys on the **rightmost**
+  `X-Forwarded-For` hop (the leftmost is attacker-controlled behind appending proxies);
+  new events `alliance:kicked` (emitted to the player *before* room removal) and
+  `alliance:role-changed`, both handled by the mobile client, which also gained a full
+  alliance-management UI.
+
+### 5.3 What the waves do not change
+
+The structural verdicts stand untouched: the scheduler is still a Postgres/Redis mirror
+with three recovery layers (F2, F3, F8 — the reconcile sweep got *safer*, not simpler),
+resolution still settles to the wall clock in the places F4/F5 name, luck is still
+`Math.random()` in a (now actually-retrying) transaction (F1), the rules are still smeared
+across `shared` and the services (F19, F20), and CORS and forensics are
+where §4.5–§4.6 left them except as noted above. (F18's refresh tokens are *fixed in
+place* — a jti-keyed `RefreshToken` table with single-use rotation and server-side
+revocation landed in `7bf152b`; only the permissive unset-CORS default survives from
+that cluster.) Hardening the implementation without
+changing the topology is exactly the outcome that justifies v2.
+
+Deliberately left open, with owners: standings/rankings have no TTL cache (product
+decision); the ABBA lock-order quirk between queue-item handlers and capture paths is
+*neutralized* by the now-working deadlock retry rather than removed (v2 forbids it
+structurally via the K6 lock canon); report retention at 30 days is flagged for product
+sign-off (it was "forever").
+
+### 5.4 The seventh lesson (see §6)
+
+The dead deadlock retry earns its own distillation: **a recovery path you have never seen
+fire may be one that never could.** It joins F12 (the constraint that constrained nothing)
+and F24 (the suite that skipped itself) as one family — safety mechanisms verified only by
+their existence, never by provoking the failure they guard. Wave 3's fix was verified by
+a live forced-deadlock reproduction, but ships **without** a regression test — the
+provoked-deadlock test is exercise 6 below, and v2 adopts the provoke-your-safety-nets
+discipline wholesale ([16-testing-strategy.md](16-testing-strategy.md) §18.3).
+
+## 6. The lessons, distilled
 
 1. **One copy of every truth.** The scheduler cluster (F2, F3, F8) is one root cause: the
    schedule existed twice. Mirrors need reconciliation; reconciliation needs sweeps; sweeps
@@ -288,8 +391,12 @@ weekly suite with pass thresholds.
    Constraint 5 (replayability) exists so that can never be ambiguous again.
 6. **Green tests must mean something.** A suite that skips itself (F24) plus no CI (F23)
    equals discipline-by-vibes. The gates in D14 are the antidote.
+7. **Provoke your safety nets.** (Added August 2026 — §5.4.) The deadlock retry that never
+   fired, the constraint that never constrained (F12), the suite that skipped itself (F24):
+   every guard needs one test that manufactures the failure it exists for and asserts the
+   guard actually engaged. A safety mechanism observed only in the happy path is folklore.
 
-## 6. Common mistakes (when doing a postmortem like this)
+## 7. Common mistakes (when doing a postmortem like this)
 
 - Cataloging flaws without extracting the KEEP list — a rebuild that discards K1–K16 would
   be a worse system with newer bugs.
@@ -299,7 +406,7 @@ weekly suite with pass thresholds.
   three patches.
 - Writing findings without file:line evidence. Unfalsifiable criticism teaches nothing.
 
-## 7. Exercises
+## 8. Exercises
 
 1. Reproduce F1 conceptually: write a 20-line script with a function that rolls
    `Math.random()` inside a retry-on-exception wrapper, inject a 30% failure rate, and log
@@ -313,8 +420,14 @@ weekly suite with pass thresholds.
 5. v1's own audit missed F2, F3, F5, F6, and F12. Write one paragraph on *why* — what do
    self-audits systematically not see? (Hint: all five live in the seams between components,
    not inside any one.)
+6. Reproduce the dead retry from §5.1/F1: write a `try/catch` whose matcher checks
+   `err.code === "40P01"`, then throw an error shaped like Prisma's wrapper —
+   `{ code: "P2010", meta: { code: "40P01" } }` — and watch the matcher miss. Fix by
+   unwrapping `meta.code` first. Then write the test that would have caught it: provoke a
+   real deadlock (two transactions locking two rows in opposite orders) and assert the
+   retry counter incremented. This is lesson 7 in miniature.
 
-## 8. Definition of done
+## 9. Definition of done
 
 - [ ] Every F-finding is either mapped to a D-decision/doc section that prevents it, or
       explicitly accepted as a v2 risk (currently: none accepted).

@@ -1,21 +1,29 @@
 import { useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { UNITS, UNIT_UNLOCK_BARRACKS, unitCost, type UnitType } from "@warband/shared";
-import { useTrain, useVillage } from "../../../src/api/hooks";
+import { useMe, useTrain, useVillage } from "../../../src/api/hooks";
+import { maxTrainable } from "../../../src/lib/army";
 import { useGame } from "../../../src/stores/game";
-import { Button, Card, CostRow, DisabledReason, Heading, Row } from "../../../src/components/ui";
+import { useNow } from "../../../src/components/Countdown";
+import { interpolateResources } from "../../../src/lib/resources";
+import { Button, Card, CostRow, DisabledReason, Heading, QueryState, Row } from "../../../src/components/ui";
 import { colors, spacing, UNIT_EMOJI, UNIT_NAMES } from "../../../src/theme";
 
 export default function BarracksScreen() {
   const { activeVillageId } = useGame();
-  const { data: village } = useVillage(activeVillageId);
+  const villageQuery = useVillage(activeVillageId);
+  const { data: village } = villageQuery;
+  const { data: me } = useMe();
   const train = useTrain(activeVillageId);
+  const now = useNow();
   const [counts, setCounts] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
 
-  if (!village) return null;
+  if (!village) return <QueryState query={villageQuery} label="Loading barracks…" />;
   const barracks = village.buildings.BARRACKS;
   const freePop = village.popCap - village.popUsed;
+  // agree with the interpolated amounts the ResourceBar shows above
+  const live = interpolateResources(village, now);
 
   return (
     <ScrollView contentContainerStyle={{ padding: spacing.md }}>
@@ -35,7 +43,7 @@ export default function BarracksScreen() {
         const needsAcademy = (stats.isNoble ?? false) && village.buildings.ACADEMY < 1;
         const count = parseInt(counts[type] ?? "", 10) || 0;
         const cost = unitCost({ [type]: Math.max(1, count) });
-        const maxByPop = Math.floor(freePop / stats.pop);
+        const max = maxTrainable(stats.cost, stats.pop, live, freePop, stats.isNoble ? Math.max(0, (me?.coinsMinted ?? 0) - (me?.livingNobles ?? 0)) : Infinity);
         return (
           <Card key={type}>
             <Row>
@@ -48,7 +56,7 @@ export default function BarracksScreen() {
                   carry {stats.carry} · pop {stats.pop}
                 </Text>
                 <View style={{ marginTop: 4 }}>
-                  <CostRow cost={UNITS[type].cost} available={village} />
+                  <CostRow cost={UNITS[type].cost} available={live} />
                 </View>
                 {locked && <DisabledReason reason={`Requires Barracks level ${unlock}`} />}
                 {needsAcademy && <DisabledReason reason="Requires an Academy" />}
@@ -66,20 +74,26 @@ export default function BarracksScreen() {
                         textAlign: "center",
                       }}
                       keyboardType="number-pad"
+                      accessibilityLabel={`${UNIT_NAMES[type]} to train, maximum ${max}`}
                       placeholder="0"
                       placeholderTextColor={colors.textDim}
                       value={counts[type] ?? ""}
                       onChangeText={(t) => setCounts((c) => ({ ...c, [type]: t }))}
                     />
                     <Pressable
-                      onPress={() => setCounts((c) => ({ ...c, [type]: String(maxByPop) }))}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Train maximum ${max} ${UNIT_NAMES[type]}`}
+                      style={{ minWidth: 44, minHeight: 44, justifyContent: "center" }}
+                      onPress={() => setCounts((c) => ({ ...c, [type]: String(max) }))}
                     >
                       <Text style={{ color: colors.blue, fontSize: 12 }}>max</Text>
                     </Pressable>
                   </View>
                   <Button
                     title="Train"
-                    disabled={count < 1}
+                    accessibilityLabel={`Train ${UNIT_NAMES[type]}`}
+                    testID={`train-${type}`}
+                    disabled={count < 1 || count > max}
                     loading={train.isPending}
                     onPress={() => {
                       setError(null);
@@ -98,6 +112,7 @@ export default function BarracksScreen() {
             {count > 0 && <Text style={{ color: colors.textDim, fontSize: 11, marginTop: 4 }}>
               Total: {cost.wood}🪵 {cost.clay}🧱 {cost.iron}⛏️ · {stats.pop * count} pop
             </Text>}
+            {count > max && <DisabledReason reason={`You can train ${max} now, based on resources, population and noble slots.`} />}
           </Card>
         );
       })}

@@ -437,7 +437,9 @@ actually sell.
 SLOs, no runbooks, one process, and recovery logic (reconcile, sweeps) that substituted
 for observability by silently self-healing. v2 inverts this: the architecture makes
 failures boring (D3/D5/D6/D12), and this document makes them *visible* — self-healing
-you can watch, budget, and rehearse.
+you can watch, budget, and rehearse. The August 2026 fix waves moved live v1 several
+steps in this direction — graceful shutdown, isolated failure domains, loud instead of
+silent recovery (§18) — and §19 is the runbook set for operating that v1 system today.
 
 ## 15. Common mistakes
 
@@ -500,6 +502,175 @@ you can watch, budget, and rehearse.
 - [ ] The capacity envelope (§12) is written down and compared against the latest
       L3/L4 load-test measurements.
 - [ ] Every engineer joining the on-call rota has read §13 and completed exercise 3.
+
+## 18. As-built notes (August 2026): what the live v1 process does now
+
+The fix waves gave the running v1 codebase (one process: Fastify API + BullMQ worker +
+socket.io) a real, if minimal, operations story. Each item below is verified against
+`apps/server/src` and matters to anyone operating v1 today — and each is a concrete
+precedent for a v2 requirement above.
+
+- **Graceful shutdown.** `SIGTERM`/`SIGINT` drain instead of kill (`src/index.ts`):
+  `worker.close()` waits for active jobs, `app.close()` drains HTTP, then the queue
+  closes and Prisma disconnects — all under a 10 s hard cap (`process.exit(1)` after).
+  Pre-fix, every deploy hard-killed jobs mid-transaction; they sat in BullMQ's stalled
+  set ~30 s, and two unlucky consecutive deploys moved a job to `failed`. This is §10's
+  rolling-deploy discipline in embryo.
+- **The worker has an `error` listener.** A BullMQ `Worker` emits `error` for
+  run-loop/Redis-level problems (lock renewal on a dropped connection); an
+  EventEmitter `error` with no listener **throws**, which here killed the combined
+  API+worker process over a transient Redis blip (`src/workers/index.ts`). The v2 rule:
+  every long-lived emitter in a deployable has an `error` listener, lint-enforced if
+  possible — one missing listener turns a degraded dependency into an outage.
+- **Dedicated fail-fast Redis for the HTTP rate limiter** (`src/lib/redis.ts`;
+  `skipOnError: true` is set at plugin registration in `src/app.ts`):
+  `maxRetriesPerRequest: 1`, no offline queue, 2 s connect timeout. Sharing BullMQ's
+  `maxRetriesPerRequest: null` connection made a Redis outage
+  hang every request including `/health` — the health check lying at exactly the
+  moment it matters. Rule: *the health-check path may not share a failure domain with
+  any optional dependency.*
+- **Reconcile is isolated and loud.** `resolveOverdue` (`src/reconcile.ts`) wraps each
+  overdue item in per-item error isolation — one poisoned item logs
+  `reconcile: <label> <id> failed` and the sweep continues; failures are *not* counted
+  as progress, so boot's drain loop (≤ 20 passes) cannot spin its budget on the same
+  poisoned head-of-line item. Boot itself survives a failed reconcile
+  (`reconcile().catch(...)`) — a server that cannot boot is strictly worse than one
+  with a delayed timer. Re-scheduling after downtime uses `addBulk` in chunks of 500
+  (one Redis round trip per chunk; big-world restarts previously serialized tens of
+  thousands of `queue.add` calls before boot finished — the API is already accepting
+  requests during startup reconciliation).
+- **Retention pruning, bounded.** The hourly branch of the 60 s sweep prunes: reports
+  > 30 days, `RESOLVED`/`CANCELLED` commands > 7 days, `DONE` shipments > 25 h (one
+  hour past the 24 h anti-pushing look-back) — each capped at 5000 rows per sweep so
+  the first prune on an old world is never a minutes-long lock-heavy delete. (The
+  expired-refresh-token purge in the same branch is still an unbounded `deleteMany` —
+  the one remaining unbounded delete; small table, indexed filter.) Open
+  product decision, flagged: 30-day report retention (previously "forever") awaits
+  sign-off; v2's answer is `action_log`-style partitioning ([07](07-data-model.md)).
+- **Config fails at boot, not in formulas.** `PORT`/`WORLD_SPEED`/`WORLD_SIZE` reject
+  NaN at startup (`src/lib/env.ts`); a bad env var previously surfaced as 500s deep in
+  travel math, far from the cause.
+
+**What to alert on, operating v1 today** (log-based until the §4 metrics exist —
+these strings are grep-stable):
+
+| Signal (log line / condition) | Meaning | Action |
+|---|---|---|
+| `reconcile: <label> <id> failed` — same id on consecutive sweeps | Poisoned timer: a deterministically-failing item | §19.2 |
+| `reconcile sweep failed` repeatedly | The safety net itself is down (DB trouble) | Treat as DB incident |
+| `worker error (non-fatal, ...)` sustained | Redis degradation under the queue | §19.1 |
+| `[redis] connection error` / `[redis:ratelimit] connection error` | Redis outage begins | §19.1 |
+| `expel scheduling failed; reconcile will recover` spike | Post-commit scheduling failing (Redis) | §19.1; confirm sweep drains |
+| `rim respawn failed for player <id>` | Player left villageless after 3 respawn attempts | Manual admin respawn; investigate WORLD_FULL |
+| `PUSHING_CAP` rejections clustering on one pair | Pushing attempt hitting the cap | [15](15-security-and-anticheat.md) review, not paging |
+| Deadlock retries exhausted (P2010/40P01 surfacing to routes) | Deadlock storm beyond retry budget | §19.3 |
+
+## 19. Runbooks for the running v1 system: the three worst incidents
+
+The §9 runbooks assume v2's architecture (resolver shards, leases, per-world flags).
+Until that exists, these three procedures cover the incidents the live v1 process —
+one Node process, Postgres as truth, Redis as scheduler — is actually exposed to. Each
+was rehearsed in miniature by the fix waves; the safety statements cite the code that
+licenses them.
+
+### 19.1 Redis outage
+
+**Safety statement:** Postgres is the truth; Redis only schedules (Doc 01 §10.6).
+Nothing is corrupting. Committed game state, timers-as-rows, and resource math are all
+intact; what degrades is *promptness* (jobs) and *liveness* (sockets).
+
+1. Confirm the shape: `[redis] connection error` spam plus BullMQ `worker error`
+   lines, while HTTP still answers. **HTTP answering is the fix waves' work** — the
+   rate limiter's dedicated fail-fast connection with `skipOnError: true` admits
+   requests without limiting during the outage. If HTTP is *also* hanging, you are on
+   a pre-wave build; restart onto current code before anything else.
+2. Do not restart the process to "fix" Redis. ioredis reconnects on its own; the
+   worker's `error` listener keeps the process alive by design.
+3. During the outage: BullMQ jobs do not fire. The 60 s reconcile sweep calls handlers
+   directly against Postgres, **but it is not Redis-free**: build/train completions land
+   without touching Redis, while command/trade arrivals schedule their follow-up
+   (`command.return` / `trade.return`) on the queue post-commit — on the BullMQ
+   connection, whose offline queue blocks forever during an outage. Expect the sweep to
+   stall on the first arrival item (its `running` guard then skips later ticks): builds
+   keep landing, battles pause until Redis returns, then reconcile drains the backlog.
+   Treat resolved-but-unscheduled returns as expected and re-run/wait out reconcile
+   after recovery. Rate limiting is open during the outage (accepted risk,
+   [15 §16.2](15-security-and-anticheat.md)); watch for abuse afterward rather than
+   blocking during.
+4. On recovery, verify in order: `worker error` lines stop; the sweep log goes quiet
+   (no overdue backlog); a test build/train job fires on time; sockets reconnect
+   (mobile clients resync via refetch on reconnect).
+5. Close by checking the stalled/failed job counts in BullMQ; deterministic job ids
+   make re-adds idempotent, so re-scheduling via a process restart is safe *after*
+   Redis is stable — but usually unnecessary; the sweep has already resolved anything
+   lost.
+
+### 19.2 Poisoned timer
+
+**Safety statement:** since the wave-2 fix, one poisoned item cannot kill the sweep —
+`resolveOverdue` isolates per item and does not count failures as progress. The blast
+radius is the one entity, not the safety net. (Pre-fix, the ordered-by-due-time query
+put the poisoned item first on *every* sweep, permanently jamming everything behind
+it — the exact incident this runbook exists for.)
+
+1. Identify: `reconcile: <label> <id> failed` with the **same id** across consecutive
+   sweeps. The label tells you the lane: `build`, `train`, `arrival`, `return`,
+   `trade`, `trade-return`, `event-start`, `event-end`.
+2. Read the logged error. Three families, three paths:
+   - **Transient** (deadlock, timeout): `gameTx` retries in-handler ([§19.3](#193-deadlock-storm));
+     if it still surfaces, it will usually clear on a later sweep. Watch two more
+     sweeps before intervening.
+   - **Code bug** (TypeError, constraint violation from a handler defect): ship the
+     fix; the sweep resolves the item on its next pass. Handlers are idempotent —
+     re-running after a partial failure is safe because every handler starts with an
+     atomic status claim.
+   - **Unresolvable by design** (corrupt row from an older bug): resolve manually via
+     the admin surface where possible; direct SQL is the last resort and follows §13's
+     two-human rule. Cancelling a command (`status = 'CANCELLED'`) is the standard
+     neutralization — the reconcile queries only select `MARCHING`/pending rows.
+3. Known worked example: a capture that rims a player on a **full world** used to
+   throw `WORLD_FULL` out of the battle transaction, leaving the command `MARCHING`
+   forever and poisoning every sweep. That class is now impossible (savepoint-isolated
+   respawn, 3 attempts, [12 §15](12-world-map.md)) — if you see a new permanent
+   failure, you have found the *next* class: fix the handler to savepoint-isolate its
+   optional side effect, and add the regression test alongside
+   `reconcile.unit.test.ts`.
+4. Close: confirm the id disappears from sweep logs and the affected player's state is
+   sane (village screen, command list); file the postmortem with the handler-hardening
+   action.
+
+### 19.3 Deadlock storm
+
+**Safety statement:** deadlocks abort cleanly; Postgres kills one victim and the other
+transaction proceeds. Nothing dupes — every handler re-runs behind an atomic claim.
+The risk is *throughput* (retry burn) and *error surfacing* (retries exhausted → 500s
+to players, failed jobs to the queue).
+
+1. Confirm the retry is actually firing — this is the wave-3 lesson. Deadlock victims
+   on raw `SELECT … FOR UPDATE` surface as Prisma `P2010` with `meta.code = 40P01`
+   (serialization failures as `40001`); `gameTx` unwraps and retries up to 2 times
+   (`src/lib/prisma.ts`). If routes are returning raw P2010 errors, the running build
+   predates the fix: deploy current code first — pre-fix builds have **zero** working
+   retries on exactly the statements that deadlock.
+2. Scope it: which pairs of code paths? Postgres logs name both queries of each
+   deadlock. The known structural quirk (deliberately open): capture paths lock two
+   *Player* rows — the new owner (`recomputePoints`), then the previous owner
+   (`recomputePlayerPoints`) — in an order that depends on which side wins, so two
+   simultaneous mutual captures are an ABBA pair, neutralized by the now-working
+   retry, not removed. A storm from *this* pair under
+   load is expected to self-clear; sustained storms mean new code broke the canonical
+   lock order (sorted village ids, then player row — [09](09-api-and-command-pipeline.md)).
+3. Mitigate throughput: `WORKER_CONCURRENCY` (env) is the pressure valve — halving it
+   halves lock contention at the cost of drain speed; safe because per-village
+   ordering never depended on serialized processing (due-list + claims + row locks,
+   `src/workers/index.ts`).
+4. Fix the cause, not the symptom: the permanent fix for any new deadlock pair is
+   restoring lock-order discipline in the offending path, plus a regression test that
+   *forces* the interleaving (the wave-3 live-reproduction standard — a deadlock fix
+   verified only by reading code is unverified, [16 §18.3](16-testing-strategy.md)).
+5. Close: deadlock rate back to baseline in Postgres logs; no `failed` jobs left (the
+   sweep re-resolves any); postmortem notes which lock order was violated and why
+   review missed it.
 
 ---
 

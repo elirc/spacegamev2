@@ -9,12 +9,9 @@ import {
   type UnitType,
 } from "@warband/shared";
 import { gameTx, prisma } from "../lib/prisma";
-import { removeGameJob, scheduleGameJobs, type GameJobName } from "../lib/queues";
-import { emitToAlliance, emitToPlayer } from "../lib/socket";
-import { pushToPlayer } from "../lib/push";
 import { now } from "../lib/time";
 import { depositResources, settleResources } from "../services/economy";
-import { recomputePoints } from "../services/construction";
+import { recomputePlayerPoints, recomputePoints } from "../services/construction";
 import { addUnits } from "../services/training";
 import { createCommand, expelAllSupport } from "../services/commands";
 import { decideCapture, rollLoyaltyHit } from "../services/conquest";
@@ -22,26 +19,7 @@ import { createReport } from "../services/reports";
 import { spawnPlayerVillage } from "../services/worldgen";
 import { recordEventProgress } from "../services/events";
 
-/** Side effects that must run only after the transaction commits. */
-interface Effects {
-  jobs: Array<{ name: GameJobName; entityId: string; delayMs: number }>;
-  removeJobs: string[];
-  emits: Array<{ playerId?: string; allianceId?: string; event: string; payload: unknown }>;
-  pushes: Array<{ playerId: string; title: string; body: string; data?: Record<string, unknown> }>;
-}
-
-const newEffects = (): Effects => ({ jobs: [], removeJobs: [], emits: [], pushes: [] });
-
-async function applyEffects(fx: Effects) {
-  // Redis round trips are the worker's per-job floor under a wave — batch them.
-  if (fx.removeJobs.length > 0) await Promise.all(fx.removeJobs.map(removeGameJob));
-  await scheduleGameJobs(fx.jobs);
-  for (const e of fx.emits) {
-    if (e.playerId) emitToPlayer(e.playerId, e.event, e.payload);
-    if (e.allianceId) emitToAlliance(e.allianceId, e.event, e.payload);
-  }
-  for (const p of fx.pushes) void pushToPlayer(p.playerId, p.title, p.body, p.data);
-}
+import { effectsTx } from '../lib/outbox';
 
 const unitsToCounts = (rows: Array<{ unitType: string; count: number }>): UnitCounts => {
   const counts: UnitCounts = {};
@@ -57,8 +35,8 @@ const sumCounts = (counts: UnitCounts) =>
 // ── build.complete ───────────────────────────────────────────────────────────
 
 export async function handleBuildComplete(itemId: string) {
-  const fx = newEffects();
-  const done = await gameTx(async (tx) => {
+
+  await effectsTx(async (tx, fx) => {
     const item = await tx.buildQueueItem.findUnique({ where: { id: itemId } });
     if (!item) return null; // already handled — idempotent (Doc 01 §10.2)
     if (item.completesAt.getTime() > Date.now() + 1500) return null; // rescheduled/cancelled
@@ -90,14 +68,14 @@ export async function handleBuildComplete(itemId: string) {
     }
     return item;
   });
-  if (done) await applyEffects(fx);
+
 }
 
 // ── train.complete ───────────────────────────────────────────────────────────
 
 export async function handleTrainComplete(itemId: string) {
-  const fx = newEffects();
-  const done = await gameTx(async (tx) => {
+
+  await effectsTx(async (tx, fx) => {
     const item = await tx.trainQueueItem.findUnique({ where: { id: itemId } });
     if (!item) return null;
     if (item.completesAt.getTime() > Date.now() + 1500) return null;
@@ -122,7 +100,7 @@ export async function handleTrainComplete(itemId: string) {
     }
     return item;
   });
-  if (done) await applyEffects(fx);
+
 }
 
 // ── command.arrive ───────────────────────────────────────────────────────────
@@ -174,8 +152,8 @@ async function resolveDueAtVillage(villageId: string, upTo: Date) {
 }
 
 async function resolveArrival(commandId: string) {
-  const fx = newEffects();
-  const resolved = await gameTx(async (tx) => {
+
+  await effectsTx(async (tx, fx) => {
     // atomic claim — the idempotency gate
     const claimed = await tx.command.updateMany({
       where: { id: commandId, status: "MARCHING" },
@@ -286,6 +264,37 @@ async function resolveArrival(commandId: string) {
     }
 
     // ── ATTACK ──
+    // An attack landing on a village the attacker captured MID-FLIGHT (the
+    // standard noble-train pattern: wave 1 captures, wave 2 lands seconds
+    // later) must bounce, not battle: resolving it would loot the attacker's
+    // own resources into a cap-free RETURN (the exact exploit the send-time
+    // self-attack block closes) and kill any allied support rushed in.
+    if (attackerPlayerId && target.playerId === attackerPlayerId) {
+      const ret = await createCommand(tx, {
+        kind: "RETURN",
+        originVillageId: target.id,
+        targetVillageId: command.originVillageId,
+        ownerPlayerId: attackerPlayerId,
+        units: attackerUnits,
+        travelMs: travelTimeMs(
+          { x: target.x, y: target.y },
+          { x: originSummary.x, y: originSummary.y },
+          slowestSpeed(attackerUnits),
+          target.worldSpeed,
+        ),
+      });
+      fx.jobs.push({ name: "command.return", entityId: ret.command.id, delayMs: ret.delayMs });
+      const report = await createReport(attackerPlayerId, "SYSTEM", {
+        kind: "attack-bounced",
+        body: `${target.name} is already yours — your army turned around without fighting.`,
+        village: targetSummary,
+        at: now().toISOString(),
+      }, tx);
+      fx.emits.push({ playerId: attackerPlayerId, event: "command:resolved", payload: { commandId, reportId: report.id } });
+      fx.emits.push({ playerId: attackerPlayerId, event: "report:new", payload: { reportId: report.id, type: "SYSTEM" } });
+      return true;
+    }
+
     const defenderStacks = await tx.villageUnit.findMany({
       where: { villageId: target.id },
       include: { supportFromVillage: { select: { id: true, playerId: true } } },
@@ -401,6 +410,27 @@ async function resolveArrival(commandId: string) {
       for (const e of expelled) {
         fx.jobs.push({ name: "command.return", entityId: e.command.id, delayMs: e.delayMs });
       }
+      // Support this village had stationed ELSEWHERE dies with the regime
+      // change: VillageUnit has no owner column — ownership is derived via
+      // supportFromVillage.playerId — so leaving the rows would let the
+      // conqueror recall (steal) the old owner's troops, mis-attribute their
+      // battle losses, and bill their population to the conquered village.
+      await tx.villageUnit.deleteMany({ where: { supportFromVillageId: target.id } });
+      // In-flight SUPPORT that departed from this village would re-create
+      // exactly such stacks on arrival — cancel it (units die mid-march).
+      // In-flight ATTACKs still resolve under the old owner's name and their
+      // returns disband at the captured home, so they need no handling here.
+      const inFlightSupport = await tx.command.findMany({
+        where: { originVillageId: target.id, kind: "SUPPORT", status: "MARCHING" },
+        select: { id: true, jobId: true },
+      });
+      if (inFlightSupport.length > 0) {
+        await tx.command.updateMany({
+          where: { id: { in: inFlightSupport.map((c) => c.id) } },
+          data: { status: "CANCELLED" },
+        });
+        fx.removeJobs.push(...inFlightSupport.map((c) => c.jobId));
+      }
       // zero out the train queue; build queue keeps running for the new owner
       const trainItems = await tx.trainQueueItem.findMany({ where: { villageId: target.id } });
       fx.removeJobs.push(...trainItems.map((t) => t.jobId));
@@ -408,6 +438,8 @@ async function resolveArrival(commandId: string) {
 
       await tx.village.update({ where: { id: target.id }, data: { playerId: attackerPlayerId } });
       await recomputePoints(target.id, tx);
+      // the LOSER's total still contains the lost village until re-summed
+      if (targetPlayer) await recomputePlayerPoints(targetPlayer.id, tx);
 
       if (targetPlayer) {
         const remaining = await tx.village.count({ where: { playerId: targetPlayer.id } });
@@ -428,30 +460,52 @@ async function resolveArrival(commandId: string) {
         if (targetPlayer.allianceId) {
           fx.emits.push({ allianceId: targetPlayer.allianceId, event: "alliance:village-lost", payload: { village: targetSummary, by: capturedByName } });
         }
-        // rimming (Doc 03 §4.4): last village lost → respawn on the world edge
+        // rimming (Doc 03 §4.4): last village lost → respawn on the world edge.
+        // A respawn failure (WORLD_FULL on a packed map) must not roll back
+        // the battle: the capture would then stay MARCHING forever and poison
+        // every reconcile sweep behind it. Savepoint-isolate the respawn.
         if (remaining === 0) {
-          const respawn = await spawnPlayerVillage(tx, {
-            worldId: target.worldId,
-            playerId: targetPlayer.id,
-            playerName: targetPlayer.name,
-            atEdge: true,
-          });
-          await tx.player.update({
-            where: { id: targetPlayer.id },
-            data: { rimmedCount: { increment: 1 } },
-          });
-          await recomputePoints(respawn.id, tx);
-          const rimReport = await createReport(targetPlayer.id, "SYSTEM", {
-            kind: "rimmed",
-            body: "Your last village has fallen. You have been given a fresh start on the edge of the world, with 24h protection.",
-            village: { id: respawn.id, name: respawn.name, x: respawn.x, y: respawn.y },
-          }, tx);
-          // 24h protection for rimmed players (Doc 03 §4)
-          await tx.player.update({
-            where: { id: targetPlayer.id },
-            data: { protectionUntil: new Date(Date.now() + 24 * 3_600_000) },
-          });
-          fx.emits.push({ playerId: targetPlayer.id, event: "report:new", payload: { reportId: rimReport.id, type: "SYSTEM" } });
+          // Retry transient failures (spawn-tile P2002 race with a concurrent
+          // registration, deadlock) like the register/join paths do — a single
+          // attempt converted a routine tile race into a permanently
+          // villageless player, since the battle commits RESOLVED and nothing
+          // ever re-runs the respawn.
+          for (let attempt = 0; attempt < 3; attempt++) {
+            await tx.$executeRaw`SAVEPOINT rim_respawn`;
+            try {
+              const respawn = await spawnPlayerVillage(tx, {
+                worldId: target.worldId,
+                playerId: targetPlayer.id,
+                playerName: targetPlayer.name,
+                atEdge: true,
+              });
+              await tx.player.update({
+                where: { id: targetPlayer.id },
+                data: { rimmedCount: { increment: 1 } },
+              });
+              await recomputePoints(respawn.id, tx);
+              const rimReport = await createReport(targetPlayer.id, "SYSTEM", {
+                kind: "rimmed",
+                body: "Your last village has fallen. You have been given a fresh start on the edge of the world, with 24h protection.",
+                village: { id: respawn.id, name: respawn.name, x: respawn.x, y: respawn.y },
+              }, tx);
+              // 24h protection for rimmed players (Doc 03 §4)
+              await tx.player.update({
+                where: { id: targetPlayer.id },
+                data: { protectionUntil: new Date(Date.now() + 24 * 3_600_000) },
+              });
+              fx.emits.push({ playerId: targetPlayer.id, event: "report:new", payload: { reportId: rimReport.id, type: "SYSTEM" } });
+              await tx.$executeRaw`RELEASE SAVEPOINT rim_respawn`;
+              break;
+            } catch (err) {
+              await tx.$executeRaw`ROLLBACK TO SAVEPOINT rim_respawn`;
+              if (attempt < 2) continue; // fresh tile roll next attempt
+              // world genuinely full (or persistent failure): the player stays
+              // villageless — surfaced in logs for an admin rather than
+              // wedging the battle forever
+              console.error(`rim respawn failed for player ${targetPlayer.id}`, err);
+            }
+          }
         }
       }
       if (attackerPlayer?.allianceId) {
@@ -511,25 +565,31 @@ async function resolveArrival(commandId: string) {
         data: { screen: "report", reportId: report.id },
       });
     }
-    if (targetPlayer && !capture.captured) {
+    if (targetPlayer) {
       // Doc 01 §2.5: defender's report hides attacker survivor counts unless
       // the defender scouted. SPEC-GAP: v1 always hides survivors AND losses
       // (losses would reveal survivors by subtraction); sent counts are shown.
+      // Sent even when the village was captured — the CONQUEST notice alone
+      // stripped the defender of all forensics for their most important battle.
       const report = await createReport(targetPlayer.id, "BATTLE", {
         ...battleCommon,
         perspective: "defender",
         attacker: { sent: attackerUnits },
         defender: { sent: defenderUnits, losses: battle.defenderLosses, survivors: battle.defenderSurvivors },
         loot,
+        captured: capture.captured,
       }, tx);
       fx.emits.push({ playerId: targetPlayer.id, event: "report:new", payload: { reportId: report.id, type: "BATTLE" } });
       fx.emits.push({ playerId: targetPlayer.id, event: "village:attacked", payload: { villageId: target.id, reportId: report.id } });
-      fx.pushes.push({
-        playerId: targetPlayer.id,
-        title: "Your village was attacked",
-        body: `${attackerPlayer?.name ?? "An enemy"} attacked ${target.name}`,
-        data: { screen: "report", reportId: report.id },
-      });
+      if (!capture.captured) {
+        // on capture the "Village lost!" push already covers it — don't double-push
+        fx.pushes.push({
+          playerId: targetPlayer.id,
+          title: "Your village was attacked",
+          body: `${attackerPlayer?.name ?? "An enemy"} attacked ${target.name}`,
+          data: { screen: "report", reportId: report.id },
+        });
+      }
     }
     // condensed reports for support owners (Doc 02 §5)
     for (const [supporterId, losses] of supportLossByPlayer) {
@@ -545,14 +605,14 @@ async function resolveArrival(commandId: string) {
     }
     return true;
   });
-  if (resolved) await applyEffects(fx);
+
 }
 
 // ── trade.arrive / trade.return ──────────────────────────────────────────────
 
 export async function handleTradeArrive(shipmentId: string) {
-  const fx = newEffects();
-  const resolved = await gameTx(async (tx) => {
+
+  await effectsTx(async (tx, fx) => {
     const claimed = await tx.tradeShipment.updateMany({
       where: { id: shipmentId, status: "MARCHING" },
       data: { status: "RETURNING" },
@@ -610,7 +670,7 @@ export async function handleTradeArrive(shipmentId: string) {
     }
     return true;
   });
-  if (resolved) await applyEffects(fx);
+
 }
 
 export async function handleTradeReturn(shipmentId: string) {
@@ -625,8 +685,8 @@ export async function handleTradeReturn(shipmentId: string) {
 // ── command.return ───────────────────────────────────────────────────────────
 
 async function resolveReturn(commandId: string) {
-  const fx = newEffects();
-  const resolved = await gameTx(async (tx) => {
+
+  await effectsTx(async (tx, fx) => {
     const claimed = await tx.command.updateMany({
       where: { id: commandId, status: "MARCHING", kind: "RETURN" },
       data: { status: "RESOLVED" },
@@ -672,5 +732,5 @@ async function resolveReturn(commandId: string) {
     }
     return true;
   });
-  if (resolved) await applyEffects(fx);
+
 }

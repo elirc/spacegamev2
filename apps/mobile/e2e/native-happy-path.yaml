@@ -1,0 +1,36 @@
+appId: com.warband.game
+---
+- launchApp:
+    clearState: true
+- tapOn: "New commander? Create an account"
+- tapOn: "Email"
+- inputText: ${EMAIL}
+- tapOn: "Password.*"
+- inputText: ${PASSWORD}
+- tapOn: "Commander name"
+- inputText: ${COMMANDER}
+- hideKeyboard
+- tapOn: "Found your village"
+- extendedWaitUntil:
+    visible: "Upgrade buildings"
+    timeout: 30000
+- tapOn: "Upgrade buildings"
+- tapOn:
+    id: "queue-TIMBER"
+- assertVisible: "Build queue: 1/2 slots"
+- tapOn: "Village"
+- assertVisible: "Timber Camp.*"
+- tapOn: "Profile"
+- scrollUntilVisible:
+    element: "Log out"
+- tapOn: "Log out"
+- assertVisible: "Log in"
+- tapOn: "Email"
+- inputText: ${EMAIL}
+- tapOn: "Password"
+- inputText: ${PASSWORD}
+- hideKeyboard
+- tapOn: "Log in"
+- extendedWaitUntil:
+    visible: "Upgrade buildings"
+    timeout: 30000

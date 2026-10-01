@@ -87,7 +87,11 @@ document and fix that first — detection layers on a forgeable core protect not
 ## 5. Closing the four HOLEs
 
 Each subsection names the v1 finding, states the v2 rule normatively, and names the test
-that pins it.
+that pins it. *Status note (August 2026): the fix waves on the live v1 codebase already
+closed the narrow core of HOLEs 1 and 2 — send-time self-attack rejection plus a
+mid-flight bounce, and a flat 24 h pair cap covering both direct sends and offer
+imbalance. §16 records the as-built mechanisms and the new invariants the waves added;
+the generalized rules below (linkage clusters, scaled caps, the ledger) remain v2 scope.*
 
 ### 5.1 Self-attack resource shuttle → lootless self-attacks
 
@@ -547,6 +551,81 @@ the foundation this document builds on, not replaces.
       prizes/badges; admin 2FA enforced; admin reads audited.
 - [ ] Client bundle secret-grep gate green in CI; ToS with automation clause and sitting
       policy drafted and reviewed.
+
+## 16. As-built notes (August 2026): exploits closed and invariants added in live v1
+
+The three fix waves are the best available case study for this document: every item
+below is a real vulnerability or integrity gap found in the running codebase, closed,
+and pinned by a test. v2 reviewers should treat this list the way §5 treats the audit —
+as a seed corpus of attacks that MUST stay closed.
+
+### 16.1 Exploits closed at the rules level
+
+| Exploit | Mechanism that closes it | Where |
+|---|---|---|
+| Self-attack resource shuttle (lossless, merchant-free self-loot bypassing the send cap) | `ATTACK` with `target.playerId === playerId` rejected at send time (`BAD_TARGET`) | `apps/server/src/services/commands.ts` |
+| Shuttle via mid-flight capture (wave 1 captures, wave 2 "attacks" your own new village) | Attack bounces home without battle; `SYSTEM` report `kind: "attack-bounced"`; no loot, no support kill | `apps/server/src/workers/handlers.ts` |
+| Lopsided-offer pushing (3000-for-1000 offers accepted by an accomplice — uncapped net transfer) | Accepted offers count their **net** imbalance against the same 24 h `DIRECT_SEND_DAILY_CAP` as direct sends ([14 §8.2](14-market-events-economy.md)) | `apps/server/src/services/market.ts` |
+| Send-cap race across the sender's villages (two 90k sends passing a 100k cap in parallel) | Cap check-and-insert serialized by `FOR UPDATE` on the sender's `Player` row | `services/market.ts` |
+| Conqueror steals the old owner's troops (support-stack ownership is *derived* via `supportFromVillage.playerId`, so captured villages' stationed-elsewhere support became recallable by the conqueror) | Capture deletes the captured village's support stationed elsewhere and cancels its in-flight `SUPPORT` commands | `workers/handlers.ts` |
+| Offer-merchant overcommit (audit GAP §3.3) | Open offers reserve merchants at creation (`availableMerchants` counts them) | `services/market.ts` |
+| Case-twin impersonation (`Bob` vs `bob`, `[TAG]` vs `[tag]` racing the app-level check) | DB functional unique indexes `("worldId", lower(name/tag))`, migration `ci_unique_names`; `P2002` mapped to friendly errors | `prisma/migrations/20260806120000_ci_unique_names` |
+| Event-score farming via sprint-baseline gaps | `event.start` claim + baseline snapshot in one tx; `seedSprintBaselines` for mid-sprint joiners | `services/events.ts` |
+
+### 16.2 New integrity invariants (the §4-table additions)
+
+- **XFF rightmost-hop rule.** The socket-handshake rate limiter keys on the client IP;
+  behind a proxy, `handshake.address` is the proxy (one bucket for the whole world) and
+  the *leftmost* `X-Forwarded-For` entry is attacker-chosen — spoof a fresh IP per
+  connect to bypass the limit, or a victim's IP to consume their bucket. The code
+  honors XFF only when `TRUST_PROXY` is set, and takes the **rightmost** hop — the one
+  appended by the proxy we trust (`apps/server/src/lib/socket.ts`). Any v2 limiter
+  keyed on IP MUST follow this rule; it generalizes to every appending-proxy header.
+- **Admin audit atomicity.** Admin audit rows commit in the **same transaction** as the
+  action they record (`routes/admin.ts`) — with one deliberate exception:
+  `create-event`, whose action commits its own writes and schedules Redis jobs, so its
+  audit is still write-after (annotated in the route). The prior write-after shape
+  everywhere else could apply an action and crash before auditing it — "audited is
+  mandatory" (§9) means atomic, not
+  eventual. Admin renames of players now also validate against `playerNameSchema`
+  (3–20 chars, `[A-Za-z0-9_]` + single spaces), so the admin panel cannot mint names
+  registration would reject; `adminResourceAdjustSchema` requires finite bounded
+  integers (`Infinity` and floats were previously accepted into warehouse math;
+  zod already rejected `NaN`).
+- **Rate-limiter isolation, fail-open by design.** The HTTP rate limiter has its own
+  Redis connection with `maxRetriesPerRequest: 1`, no offline queue, and
+  `skipOnError: true` (`lib/redis.ts`, `app.ts`). Sharing BullMQ's mandatory
+  `maxRetriesPerRequest: null` connection meant a Redis outage queued every limiter
+  command forever — hanging every HTTP request *including `/health`*. Decision recorded:
+  during a Redis outage the limiter admits traffic rather than killing the API; abuse
+  during an outage window is accepted risk, an unavailable game is not. (This is the
+  operational face of D3: Redis must never be load-bearing for availability.)
+- **Account deletion leaves no levers.** Deletion removes the player's support
+  stationed elsewhere *before* barbarianizing villages (derived ownership again),
+  cancels in-flight `SUPPORT`, deletes dangling invites, promotes an alliance
+  successor or disbands, anonymizes the row, and disconnects sockets in every world
+  ([13 §8](13-alliances-and-social.md)).
+- **Boot-time config honesty.** `PORT`/`WORLD_SPEED`/`WORLD_SIZE` fail fast on NaN, and
+  the well-known dev JWT secrets refuse to boot outside
+  `NODE_ENV=development/test`-with-localhost-DB (`lib/env.ts`) — the old guard only
+  fired on exactly `NODE_ENV=production`, so a staging box sailed through with
+  forgeable tokens.
+
+### 16.3 The verification pattern that found the deepest bug
+
+Wave 3 was produced by *adversarial review agents* instructed to disprove, not confirm,
+the hardening claims — and the standard was live reproduction, not code reading. The
+flagship find: `gameTx`'s deadlock retry was **dead code**. Prisma 6 wraps raw-SQL
+failures as `P2010` with the Postgres code nested in `meta.code`; the retry matched
+only top-level `P2034` — and since **every row lock in the codebase is raw
+`SELECT … FOR UPDATE`**, exactly the statements that deadlock were never retried. The
+fix unwraps `meta.code` (`40P01` deadlock, `40001` serialization failure) and was
+verified against a live forced deadlock (`lib/prisma.ts`). Two lessons this document
+adopts: (1) *a retry path that has never fired in a test is a claim, not a mechanism* —
+error-classification code needs a test that produces the real error; (2) review agents
+tasked to break a claim find what confirmation-shaped review misses. The v2 exploit
+catalog ([16 §11](16-testing-strategy.md)) should be run in exactly that adversarial
+posture.
 
 ---
 

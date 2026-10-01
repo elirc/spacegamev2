@@ -41,6 +41,12 @@ made several decisions that earned their keep and are carried into v2 deliberate
 What v2 *re-shapes* is everything the timing engine touches: v1 scattered WHEN across
 six `completesAt`/`arrivesAt` columns plus mirrored Redis jobs; v2 has one spine.
 
+The 2026-08 fix waves retrofitted several of this document's constraints into live v1 —
+case-insensitive functional uniques (migration `20260806120000_ci_unique_names`), two
+hot-path indexes (`20260807102359_perf_indexes_alliance_shipment`), a bounded retention
+prune, and a hardened deletion flow. Each is noted in place below: where v1 has already
+paid for a rule, this schema records the receipt.
+
 ## 3. Conventions
 
 - **`snake_case`, singular table names** (00 §7). One deviation: the users table is
@@ -278,7 +284,11 @@ create table player (
   unique (user_id, world_id)                  -- one character per world (kept from v1;
                                               -- NULLs pass, which is exactly right for ghosts)
 );
-create unique index player_name_idx    on player (world_id, lower(name)); -- names unique per world, case-insensitively
+create unique index player_name_idx    on player (world_id, lower(name)); -- names unique per world, case-insensitively.
+  -- v1 proved this the hard way (2026-08, migration ci_unique_names): the app-level
+  -- insensitive pre-check ran outside the insert transaction, so two concurrent
+  -- "Bob"/"bob" registrations could both commit — the visual-impersonation vector the
+  -- check documented. The DB index is the only real gate; app checks are UX.
 create index        player_ranking_idx on player (world_id, points desc); -- rankings page (v1 perf index, kept)
 
 -- D11: the forensic record. Append-only, partitioned by day (§9), written by an
@@ -446,6 +456,7 @@ create table alliance (
 );
 create unique index alliance_tag_idx on alliance (world_id, lower(tag))
   where disbanded_at is null;                -- live tags unique; dead alliances free their tag
+  -- (v1: Alliance_worldId_tag_ci_key since 2026-08, same lesson as player_name_idx)
 
 create table alliance_member (
   player_id   bigint not null references player(id),
@@ -455,7 +466,10 @@ create table alliance_member (
   joined_at   timestamptz(3) not null default now(),
   primary key (player_id)                    -- "one alliance per player" as a constraint
 );
-create index alliance_member_roster_idx on alliance_member (alliance_id); -- roster, member count (locked count at 40)
+create index alliance_member_roster_idx on alliance_member (alliance_id); -- roster, member count (locked count at 40).
+  -- v1 ran membership on player.alliance_id and shipped without this index; member
+  -- counts, rosters, directory joins, and war-room membership resolution all scanned
+  -- until Player_allianceId_idx landed (2026-08, perf_indexes_alliance_shipment).
 
 create table alliance_invite (
   id          uuid primary key,
@@ -549,6 +563,20 @@ Cancel redeposits in one transaction. Accept is an atomic claim
 winner) before any shipment is created. The pushing-cap ledger (`resource_transfer`)
 that closes the audit's HOLE §3.2 is specified in
 [14-market-events-economy.md](14-market-events-economy.md).
+
+**Anti-pushing needs an index and a discriminator — v1's receipt (2026-08).** v1 enforces
+the 24 h direct-send cap (and, since wave 3, the *net-imbalance* cap on accepted offers)
+by aggregating shipments per player pair over a rolling day. That required two schema
+facts this spec must not lose: a `kind` discriminator on the shipment (`SEND` vs `OFFER`
+legs are capped differently — the 3:1 ratio already bounds balanced offers), and the
+covering index `TradeShipment(fromVillageId, kind, departedAt)` — without it the cap
+check was an unindexed history scan *held under the sender's player row lock*
+([09 §3.4](09-api-and-command-pipeline.md)), growing with every trade ever made. v2's
+`resource_transfer` ledger inherits both: the `source` discriminator and a
+`(world_id, from_player_id, to_player_id, created_at)` index from day one
+([14 §3.2](14-market-events-economy.md)), plus the retention row in §9
+(the cap aggregates look back 24 h and 7 d — 14 §3.3 — so ledger retention is
+measured in days, not months).
 
 ### 6.7 Events and meta
 
@@ -691,7 +719,19 @@ partitions past retention (verified empty of pending rows first, alerting if not
 | `action_log` | day(`at`) | 90 days, then drop (forensics window; 15 §) |
 | `idempotency_key` | not partitioned | `expires_at` sweep, 48 h |
 | `report` | not partitioned | visible 60 d, pruned at 180 d by batched delete (config) |
+| `resource_transfer` | day(`created_at`) | 14 days (cap windows look back ≤ 7 d — 14 §3.3 — plus dispute/detection margin) |
 | chat messages | not partitioned | pruned at 90 d by batched delete |
+
+**v1 status (2026-08): retention exists now, without partitions.** Live v1 grew the same
+policy as an hourly bounded prune inside the reconcile sweep
+(`apps/server/src/reconcile.ts`): reports > 30 d, resolved/cancelled commands > 7 d, DONE
+shipments > 25 h (the pushing aggregate looks back 24 h — one hour of slack), each capped
+at 5,000 rows per sweep so the first prune on a months-old world is not a minutes-long,
+lock-heavy DELETE. Before that, *nothing* had ever deleted historical rows, and reports
+plus resolved commands were on track to dominate every table within months. Two notes:
+the 30-day report retention is flagged for product sign-off — this doc's 60 d visible /
+180 d prune supersedes it if approved; and batched deletes are fine at v1's scale — the
+partition design above exists so v2 never pays the dead-tuple bill at 10×.
 
 **The unique-constraint rule** (the lesson of this section): Postgres requires every
 unique constraint on a partitioned table to **include the partition key**. So the
@@ -821,6 +861,21 @@ login disabled) → execution:
 The deletion script implements exactly this table, runs inside `gameTx`, writes its own
 `action_log` entry (subject: the deleted user id), and is idempotent. A restore inside
 the grace window flips `deleted_at` back.
+
+v1's implemented flow (hardened 2026-08, `apps/server/src/routes/misc.ts`) earned three
+ordering rules the script inherits:
+
+- **Delete the player's support stationed elsewhere BEFORE barbarianizing their
+  villages.** Support-stack ownership is *derived* through the source village's
+  `player_id`; null that first and the filter matches nothing — the stacks sit in allies'
+  villages forever as unrecallable ghost defense (and ghost population).
+- **Cancel in-flight SUPPORT commands** — they would recreate exactly such stacks on
+  arrival. Attacks and returns resolve naturally and disband at the now-barbarian home.
+- **Settle alliance bookkeeping like a leave, per world:** a sole-member alliance
+  disbands; a departing leader promotes a successor (officers first, then points, then id
+  as the deterministic tiebreak) so no alliance is ever leaderless; dangling invites and
+  applications are deleted. Live sockets are then disconnected in *every* world the
+  account plays in — the handshake rejects the tombstoned user thereafter.
 
 ## 14. Design notes
 

@@ -28,11 +28,15 @@ describe("formula snapshots, levels 1–25 (rebalancing must be a deliberate dif
   it("productionPerHour", () => {
     expect(levels.map((l) => productionPerHour(l).toFixed(2))).toMatchSnapshot();
     expect(productionPerHour(0)).toBe(5);
+    // the level-0 floor scales with world speed like every other level
+    expect(productionPerHour(0, 3)).toBe(15);
     expect(productionPerHour(3, 2)).toBeCloseTo(productionPerHour(3) * 2);
   });
 
   it("warehouseCapacity", () => {
     expect(levels.map((l) => warehouseCapacity(l))).toMatchSnapshot();
+    // below-domain guard: no warehouse row → explicit floor, not the curve at -1
+    expect(warehouseCapacity(0)).toBe(500);
   });
 
   it("farmCapacity", () => {

@@ -492,7 +492,9 @@ pinning of formulas, race tests as N-parallel invariants, integration tests that
 cleanly without infrastructure, the wave benchmark (`apps/server/scripts/bench-wave.ts`)
 as the seed of L2. v2's additions are the layers v1 lacked: property tests, goldens with
 a review gate, determinism/lag suites, chaos, simulation, and the exploit catalog —
-which is exactly the list of v1 incidents and audit findings, turned into CI.
+which is exactly the list of v1 incidents and audit findings, turned into CI. The
+August 2026 fix waves grew the live v1 suite substantially — §18 inventories it, and
+several of its regression tests are the direct ancestors of catalog entries above.
 
 ## 15. Common mistakes
 
@@ -563,6 +565,55 @@ which is exactly the list of v1 incidents and audit findings, turned into CI.
 - [ ] Device/lifecycle matrix documented and executed on the current release candidate.
 - [ ] Launch-readiness checklist (§13.2) reviewed and every line either checked or
       formally waived with a written reason.
+
+## 18. As-built notes (August 2026): the real v1 suite after the fix waves
+
+The v2 program above is the target; this section is the inventory of what actually
+runs green today, because the fix waves both grew it and *used* it. Every *rules-level*
+wave fix shipped with a test; the process/infra fixes (graceful shutdown, rate-limiter
+connection isolation, XFF keying, env NaN guards, the P2010 retry unwrap) were verified
+live but remain untested — §18.3's manufactured-error rule exists precisely to close
+that class. The suite is the regression fence v2 must not drop below.
+
+### 18.1 The suite by the numbers
+
+| Package | Files | Tests | What they cover |
+|---|---|---|---|
+| `apps/server/tests` | 6 | **70** | `integration.test.ts` (26): full HTTP flows — register→build→attack→report, conquest edge cases, alliances, view-parity. `hardening.integration.test.ts` (22): the exploit/race catalog — send-cap race, ci-unique names, admin-ban atomicity, deletion ghost-support. `conquest.test.ts` (12): pure capture-decision cases. `community.integration.test.ts` (8): market/trading, events, custom worlds, world chat. `reconcile.unit.test.ts` (1): per-item error isolation, failures not counted as progress. `push.unit.test.ts` (1): `DeviceNotRegistered` ticket pruning. |
+| `apps/mobile/tests` | 3 | **19** | `socket.test.ts` (8): every socket event's cache-invalidation contract, incl. `alliance:kicked` / `alliance:role-changed`. `client.test.ts` (7): API client — bearer attach, single-flight refresh, 401 retry-once, session-ending vs. transient refresh failures. `session.test.ts` (4): session store — secure-storage persistence/hydration and logout revocation semantics. (Clock-skew sampling in `src/api/clock.ts` is currently untested — a known gap.) |
+| `packages/shared/tests` | 3 | **44** | `combat.test.ts` (18), `formulas.test.ts` (15, snapshot-pinned levels incl. the level-0 `productionPerHour × worldSpeed` and `warehouseCapacity(0) = 500` fixes), `schemas.test.ts` (11, incl. the 0–1000 map bound and player-name impersonation rules). |
+
+The seven regression tests wave 3 added are worth naming because each pins a bug class,
+not a bug: mid-flight attack bounce; reconcile per-item isolation; `villageViews`
+population parity (the batched read returns exactly what the per-village reads did);
+the send-cap race under parallel sends; deletion ghost-support; admin-ban audit
+atomicity; push-token pruning.
+
+### 18.2 The live smoke test
+
+Beyond the suite, wave 3 was signed off by an end-to-end smoke run **against the
+running server**: real registration, real builds and attacks, real BullMQ timers, real
+socket events — the v1-scale ancestor of the §7.1 canary. The practice to keep: a
+hardening wave is not done when the suite is green; it is done when a scripted player
+has walked the changed paths against the deployed process. The canary institutionalizes
+this; until it exists, the manual smoke script is mandatory per release.
+
+### 18.3 The adversarial-verification pattern
+
+Wave 3's method — reviewers tasked to *disprove* each fix, with live reproduction as
+the standard of proof — found the P2010 dead-retry bug that code-reading review had
+passed twice ([15 §16.3](15-security-and-anticheat.md) has the full account). Two rules
+this document adopts from it:
+
+- **Error-classification code requires a manufactured real error.** A retry/fallback
+  branch that has never fired in a test is untested code wearing a seatbelt-shaped
+  sticker. The chaos suite (§6) already forces this for crashes; unit-level
+  classification (Prisma error unwrapping, taxonomy mapping) needs the same: the test
+  must produce the actual driver error, not a hand-built object shaped like one.
+- **Run the exploit catalog (§11) in adversarial posture.** The assignment is "break
+  the claim," not "confirm the fix" — concretely: each catalog PR review asks for the
+  *strongest* attack the reviewer could not make work, written down. A catalog whose
+  tests were authored only by the fixer converges on confirmation.
 
 ---
 

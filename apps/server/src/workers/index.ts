@@ -53,5 +53,12 @@ export function startWorkers() {
   worker.on("failed", (job, err) => {
     console.error(`job ${job?.name}:${job?.data.entityId} failed`, err);
   });
+  // MANDATORY: BullMQ Workers emit "error" for run-loop/Redis-level problems
+  // (lock renewal on a dropped connection, etc). An EventEmitter "error" with
+  // no listener throws — which here would kill the combined API+worker
+  // process over a transient Redis blip. Jobs recover via retry + reconcile.
+  worker.on("error", (err) => {
+    console.error("worker error (non-fatal, jobs recover via retry/reconcile)", err);
+  });
   return worker;
 }

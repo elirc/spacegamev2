@@ -1,0 +1,36 @@
+{
+  "date": "2026-09-04",
+  "baseCommit": "11522fe",
+  "reviewedUncommittedChanges": true,
+  "node": "22.16.0",
+  "pnpm": "9.12.3",
+  "typecheck": "passed",
+  "lint": "passed",
+  "freshMigrations": { "passed": 7 },
+  "existingTests": {
+    "shared": { "passed": 44, "files": 3 },
+    "mobile": { "passed": 19, "files": 3 },
+    "server": { "passed": 71, "files": 6, "skipped": 0 },
+    "totalPassed": 134
+  },
+  "additionalMobileProbes": {
+    "defectsReproduced": 3,
+    "cases": [
+      "Late refresh restores logged-out account",
+      "Late old-account refresh overwrites new-account tokens",
+      "Rejected old-account refresh logs out new account"
+    ]
+  },
+  "environmentProbe": { "acceptedProductionExampleSecrets": true },
+  "redisOutageProbe": { "schedulingStillPendingAfterMs": 2000, "catchReached": false },
+  "databaseOutageProbe": { "accessStatus": 401, "refreshStatus": 401 },
+  "androidExport": {
+    "status": "failed",
+    "modulesProcessed": 1152,
+    "error": "Unable to resolve react-native-screens from @react-navigation/native-stack",
+    "localDiagnosis": "The installed react-native-screens junction points to missing package content; package.json does not exist at that location"
+  },
+  "webExport": { "status": "blocked", "error": "Required react-native-web dependency is missing" },
+  "browser": { "status": "blocked", "error": "Cannot redefine property: process during browser tooling initialization" },
+  "liveSmoke": "See live-smoke-results.json"
+}

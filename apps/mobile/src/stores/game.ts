@@ -6,6 +6,7 @@ interface RallyPrefill {
   x?: number;
   y?: number;
   kind?: "ATTACK" | "SUPPORT" | "SCOUT";
+  relation?: "self" | "alliance" | "enemy" | "barbarian";
 }
 
 interface GameState {

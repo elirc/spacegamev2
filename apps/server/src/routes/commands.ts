@@ -62,11 +62,13 @@ export function commandRoutes(app: FastifyInstance) {
         return { result, defender: target.player };
       });
 
+      // Post-commit: a Redis hiccup must not 500 a command that already
+      // marched — the user's retry would send a SECOND army. Reconcile recovers.
       await scheduleGameJob(
         result.jobName as "command.arrive" | "command.return",
         result.command.id,
         result.delayMs,
-      );
+      ).catch((err) => req.log.error({ err }, "command scheduling failed; reconcile will recover"));
 
       // Defender experience (Doc 01 §6.4): incoming attacks are always visible;
       // arrival time is shown, composition never is.
@@ -111,8 +113,15 @@ export function commandRoutes(app: FastifyInstance) {
       const { cancelledJobId, ret } = await gameTx((tx) =>
         cancelCommand(req.params.id, req.playerId, tx),
       );
-      await removeGameJob(cancelledJobId);
-      await scheduleGameJob("command.return", ret.command.id, ret.delayMs);
+      // Post-commit: the cancel already committed — don't 500 on Redis. A
+      // missed removal is harmless (the arrive handler sees CANCELLED and
+      // no-ops); a missed return-schedule is re-added by reconcile.
+      await removeGameJob(cancelledJobId).catch((err) =>
+        req.log.error({ err }, "cancelled-job removal failed; arrive handler will no-op"),
+      );
+      await scheduleGameJob("command.return", ret.command.id, ret.delayMs).catch((err) =>
+        req.log.error({ err }, "return scheduling failed; reconcile will recover"),
+      );
       return reply.send({ ok: true, returnsAt: ret.command.arrivesAt });
     } catch (err) {
       return sendError(reply, err);
@@ -131,7 +140,9 @@ export function commandRoutes(app: FastifyInstance) {
           units: body.units,
         }),
       );
-      await scheduleGameJob("command.return", ret.command.id, ret.delayMs);
+      await scheduleGameJob("command.return", ret.command.id, ret.delayMs).catch((err) =>
+        req.log.error({ err }, "recall scheduling failed; reconcile will recover"),
+      );
       return reply.send({ ok: true, returnsAt: ret.command.arrivesAt });
     } catch (err) {
       return sendError(reply, err);

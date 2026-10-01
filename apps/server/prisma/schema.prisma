@@ -26,6 +26,8 @@ model User {
   createdAt     DateTime  @default(now())
   players       Player[]
   refreshTokens RefreshToken[]
+  sessions      Session[]
+  passwordResets PasswordReset[]
 }
 
 // One row per outstanding refresh token (jti). Rotation deletes the used row
@@ -37,7 +39,41 @@ model RefreshToken {
   userId    String
   expiresAt DateTime
   createdAt DateTime @default(now())
+  sessionId String?
+  session Session? @relation(fields: [sessionId], references: [id], onDelete: Cascade)
 
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Session {
+  id String @id @default(uuid())
+  userId String
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  refreshTokens RefreshToken[]
+  devices PushDevice[]
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model PushDevice {
+  token String @id
+  sessionId String
+  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  updatedAt DateTime @updatedAt
+  @@index([sessionId])
+}
+
+model PasswordReset {
+  id String @id @default(uuid())
+  userId String
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  @@index([expiresAt])
   @@index([userId])
 }
 
@@ -84,6 +120,9 @@ model Player {
   @@unique([userId, worldId])
   @@unique([worldId, name])
   @@index([worldId, points(sort: Desc)])
+  // hot filter: member counts on join/accept, member listings, alliance
+  // directory + rankings joins, war-room membership resolution
+  @@index([allianceId])
 }
 
 model Village {
@@ -217,6 +256,7 @@ model Report {
   createdAt DateTime @default(now())
 
   @@index([playerId, createdAt(sort: Desc)])
+  @@index([createdAt])
 }
 
 model Alliance {
@@ -260,6 +300,7 @@ model AllianceMessage {
   createdAt  DateTime @default(now())
 
   @@index([allianceId, createdAt(sort: Desc)])
+  @@index([createdAt])
 }
 
 // Doc 05 §4 — resource-adjust / ban actions must be audited
@@ -299,6 +340,7 @@ model TradeOffer {
 
   @@index([worldId, status, createdAt(sort: Desc)])
   @@index([villageId, status]) // per-village "my offers" + open-offer cap
+  @@index([status, createdAt])
 }
 
 model TradeShipment {
@@ -324,6 +366,9 @@ model TradeShipment {
   @@index([homeVillageId, status])
   @@index([status, arrivesAt])
   @@index([toVillageId, status])
+  // anti-pushing 24h aggregate joins on fromVillage while holding the
+  // sender's player row lock — keep that scan indexed as history grows
+  @@index([fromVillageId, kind, departedAt])
 }
 
 // ── Events & competitions ────────────────────────────────────────────────────
@@ -354,9 +399,42 @@ model EventScore {
   score    Float  @default(0)
   /// POINTS_SPRINT: player points snapshot at event start
   baseline Float  @default(0)
+  finalRank Int?
+  finalName String?
 
   @@unique([eventId, playerId])
   @@index([eventId, score(sort: Desc)])
+}
+
+// Authoritative point changes let delayed event workers reconstruct deadlines.
+model PointChange {
+  id BigInt @id @default(autoincrement())
+  playerId String
+  worldId String
+  delta Int
+  occurredAt DateTime @default(now())
+  @@index([playerId, occurredAt])
+  @@index([occurredAt])
+}
+
+model GameOutbox {
+  id String @id @default(uuid())
+  payload Json
+  createdAt DateTime @default(now())
+  @@index([createdAt])
+}
+
+model ActionAudit {
+  id String @id @default(uuid())
+  userId String
+  playerId String?
+  worldId String?
+  action String
+  status Int
+  requestId String
+  createdAt DateTime @default(now())
+  @@index([createdAt])
+  @@index([playerId, createdAt])
 }
 
 /// Permanent achievements shown on public profiles (event wins etc.)
@@ -382,4 +460,5 @@ model WorldMessage {
   createdAt DateTime  @default(now())
 
   @@index([worldId, createdAt(sort: Desc)])
+  @@index([createdAt])
 }

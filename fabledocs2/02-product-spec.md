@@ -75,7 +75,7 @@ everything else.
 |---|---|---|---|
 | `speed` | 1.0 | 0.5–5.0 | Multiplies production, build/train speed, loyalty regen. Applied at scheduling time, never retroactively. |
 | `unit_speed` | 1.0 | 0.5–2.0 | Extra multiplier on all travel (armies and merchants). |
-| `size` | 500 | 250–1000 | Map is `size × size`; players spawn on an expanding ring from center. |
+| `size` | 500 | 100–1000 | Map is `size × size`; players spawn on an expanding ring from center. Coordinate validation is bounded by the max (0–1000), everywhere, including map queries. |
 | `night_bonus_window` | 00:00–08:00 UTC | any window, or off | Defender power × 2 while `resolve_at` falls in the window (§3.7). |
 | `protection_hours` | 72 | 24–168 | Beginner protection full-immunity phase (§3.9). |
 | `protection_points` | 500 | — | Points ceiling that ends protection early. |
@@ -94,11 +94,11 @@ Three resources: **wood, clay, iron**. Stored per village as lazy-settlement anc
 | Building | Max | Requires | Effect | Base cost (w/c/i) | Base time | Base points |
 |---|---|---|---|---|---|---|
 | `HQ` | 20 | — | Unlocks construction; build time × 0.96^level | 90/80/70 | 15 m | 10 |
-| `TIMBER` | 25 | — | Produces wood: `30 × 1.163^(L−1) × speed` per hour (level 0 = 5/h) | 50/60/40 | 10 m | 3 |
+| `TIMBER` | 25 | — | Produces wood: `30 × 1.163^(L−1) × speed` per hour (level 0 = `5 × speed`/h) | 50/60/40 | 10 m | 3 |
 | `CLAY` | 25 | — | Produces clay, same curve | 65/50/40 | 10 m | 3 |
 | `IRON` | 25 | — | Produces iron, same curve | 75/65/70 | 12 m | 3 |
 | `FARM` | 25 | — | Population capacity `240 × L` | 45/40/30 | 20 m | 4 |
-| `WAREHOUSE` | 25 | — | Resource cap `⌊1000 × 1.2294^(L−1)⌋` per resource | 60/50/40 | 15 m | 3 |
+| `WAREHOUSE` | 25 | — | Resource cap `⌊1000 × 1.2294^(L−1)⌋` per resource; level 0 = flat **500** | 60/50/40 | 15 m | 3 |
 | `BARRACKS` | 20 | HQ 3 | Unlocks units by level; train time × 0.97^level | 200/170/90 | 30 m | 4 |
 | `WALL` | 20 | BARRACKS 1 | Defense × (1 + 0.05·L) plus flat +20 defense per level | 50/100/20 | 60 m | 4 |
 | `MARKET` | 15 | HQ 3, WAREHOUSE 2 | +2 merchants per level ([14](14-market-events-economy.md)) | 100/100/100 | 45 m | 5 |
@@ -151,11 +151,25 @@ Rules (each phrased to be testable):
 
 - The server MUST reject `ATTACK`/`SUPPORT`/`SCOUT` where origin and target are the same
   village, and any command whose target is in another world.
+- The server MUST reject `ATTACK` against **any village the sending player owns**, at
+  send time, with error `BAD_TARGET`. A self-attack is not a null-op: it is a
+  lossless, merchant-free resource transfer (the "battle" against your own empty garrison
+  costs nothing and the survivors carry loot home), which bypasses every anti-pushing
+  control in [14](14-market-events-economy.md). v1 shipped this hole and closed it in the
+  August 2026 hardening waves; v2 rejects it by design.
+- **Mid-flight ownership flip → bounce.** If an `ATTACK` arrives at a village the attacker
+  *now* owns — captured by another of their commands while this one was marching — it MUST
+  bounce: the army turns around and travels home, no battle, no loot, no loyalty effect.
+  The attacker receives a `SYSTEM` report of kind `attack-bounced`. Resolving the battle
+  instead would loot the attacker's own village through the same-economy hole above.
+  (`SUPPORT` arriving at a newly-owned village simply garrisons as own-adjacent support;
+  it has no loot channel.)
 - Units sent MUST exist in the origin garrison as *own* stacks at creation time; foreign
   support in your village is not yours to send.
-- `ATTACK` against a village owned by the same **user** (any of their characters' villages)
-  or by a village inside the same active sitter link is legal but loots nothing and scores
-  nothing — the same-economy rule, specified in [14-market-events-economy.md](14-market-events-economy.md).
+- `ATTACK` against a village owned by another character of the same **user**, or inside
+  the same active sitter link, is legal but loots nothing and scores nothing — the
+  same-economy rule, specified in
+  [14-market-events-economy.md](14-market-events-economy.md).
 - Concurrent in-flight `ATTACK` commands per attacker→defender **player pair** are capped at
   **8** (anti fake-flood; v1 gap `../fabledocs/anticheat.md` §8.4).
 - An immediate send MAY be recalled within **90 s** of launch: the army turns around,
@@ -250,6 +264,19 @@ living-noble cap by one (`maxLivingNobles = coinsMinted`) → train `NOBLE` → 
   expelled home as `RETURN`s, the training queue cancels (the build queue keeps running for
   the new owner), points recompute for both players, reports fire — all in the battle's
   transaction.
+- **The flipped village's own support dies with it.** Any support the captured village had
+  stationed in *other* villages is destroyed in the same transaction, and its in-flight
+  `SUPPORT` commands are canceled. Support ownership is derived from the origin village,
+  so leaving those stacks alive would hand the conqueror recall rights over the old
+  owner's troops — a theft channel v1 shipped and closed in August 2026. Troops follow
+  the *player*, villages follow the conqueror; support from a lost village is lost.
+- **Both sides get full receipts.** The defender MUST receive the complete `BATTLE` report
+  for the capturing attack (their §3.10 asymmetric view) *in addition to* the `CONQUEST`
+  notice — losing the village never costs the player the record of how. Exactly one push
+  notification fires for the pair, not two.
+- **Points stay truthful.** The loser's total points are re-summed from their remaining
+  villages at capture time — never decremented incrementally, which drifts under
+  concurrent capture and rimming.
 - **Noble trains** — 2–4 noble attacks in adjacent 100 ms slots — resolve deterministically
   under R3/R4. The edge case is spec: if a second train lands after the first captures, it
   attacks a fresh 25-loyalty village its owner now owns, and does nothing.
@@ -296,6 +323,11 @@ recomputed.
 - Reports MUST be **replayable** (constraint 5): each stores its `event_id`; admin tooling
   recomputes the battle bit-for-bit from `(world_seed, event_id)` and the event log. This is
   the difference between "the game feels wrong" and an answerable support ticket.
+- Reports are retained **30 days** for free accounts, then pruned by a bounded background
+  sweep (retention is a product number, owned here; the sweep mechanics belong to
+  [17-observability-and-operations.md](17-observability-and-operations.md)). "Report
+  tooling" in §3.13 extends the archive for subscribers. Immutability holds for the full
+  retention window — pruning deletes whole reports, never edits them.
 
 ### 3.11 Social, market, events
 
@@ -305,7 +337,20 @@ The market (merchants, escrowed offers, anti-pushing), world events
 (`LOOT_RACE` / `BARB_HUNT` / `POINTS_SPRINT`), badges, and the macro-economy are specified
 in [14-market-events-economy.md](14-market-events-economy.md). Both are product features of
 this game, not add-ons: the domination endgame is an alliance mechanic, and the economy's
-integrity rules are game rules.
+integrity rules are game rules. Two of those rules are important enough to state here:
+
+- **The pushing cap covers the market too.** Direct sends between two players are capped
+  per rolling 24 h (`DIRECT_SEND_DAILY_CAP`, 100,000 resources), and an accepted market
+  offer counts its **net imbalance** — `|offered − asked|`, charged to the net giver →
+  net receiver pair — against the *same* cap. Balanced trades cost nothing against it;
+  transfers between one player's own villages are exempt. Without the offer rule, a
+  lopsided 3:1 offer accepted repeatedly is an uncapped pushing channel that makes the
+  send cap decorative (v1 closed exactly this in August 2026).
+- **Mid-event joiners get baselines.** A player who registers or joins a world during a
+  `POINTS_SPRINT` MUST get a baseline row seeded at join time, so the sprint scores their
+  growth *since joining* — never their absolute points, and never a zero baseline that
+  awards their whole existing account as "progress." Event start itself is transactional:
+  either the event and every participant baseline exist, or none do.
 
 ### 3.12 Player-facing timing rules — published, not hidden
 
@@ -415,7 +460,12 @@ Writing the cut and its reason makes reversal a decision with an owner, not a dr
 **v1 comparison.** The game is v1's game. Changes: scheduled sends (new), morale (new),
 night bonus (new), protection decay + forfeit (new), contested scouting (changed), published
 grid (new), same-economy loot rule ([14](14-market-events-economy.md), closes a HOLE),
-monetization formalized under D15. Everything else in §3.3–§3.8 is v1 verbatim.
+monetization formalized under D15. Everything else in §3.3–§3.8 is v1 verbatim — including
+the rules v1 itself adopted in its August 2026 hardening waves, which v2 inherits as
+*live-tested* rather than new: the self-attack ban and mid-flight bounce (§3.5), the
+support-dies-on-capture and defender-report-on-capture rules (§3.8), the offer
+net-imbalance pushing cap and mid-sprint baselines (§3.11), and 30-day report retention
+(§3.10). See [01 §5](01-v1-postmortem.md) for the full list of what those waves changed.
 
 ## 5. Common mistakes
 
@@ -423,7 +473,7 @@ monetization formalized under D15. Everything else in §3.3–§3.8 is v1 verbat
   conversation; "at 500 points" is a test. Every MUST above carries its constant.
 - **Letting the client compute a time.** The send screen previews travel with shared rules,
   but the authoritative `launch_at`/`resolve_at` come back from the server. Preview and
-  authority: same code, never the same call site (03 §14).
+  authority: same code, never the same call site (03 §17).
 - **Treating monetization as out of scope for engineering.** "No paid speed-ups" is an
   architectural property: if entitlements can influence the rules engine, D7 purity is
   already broken. The wall is the guarantee.

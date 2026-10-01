@@ -1,20 +1,25 @@
-import { Alert, Pressable, ScrollView, Text, View } from "react-native";
+import { Pressable, ScrollView, Text, View } from "react-native";
+import { Alert } from "../../src/lib/alert";
 import { router } from "expo-router";
-import { useCancelBuild, useMe, useVillage, useVillages } from "../../src/api/hooks";
+import { useCancelBuild, useCancelCommand, useMe, useVillage, useVillages } from "../../src/api/hooks";
 import { useGame } from "../../src/stores/game";
-import { Countdown } from "../../src/components/Countdown";
-import { Button, Card, EmptyState, Heading, Row } from "../../src/components/ui";
+import { Countdown, useNow } from "../../src/components/Countdown";
+import { Button, Card, ErrorNotice, Heading, QueryState, Row } from "../../src/components/ui";
+import { SupportRecall } from "../../src/components/SupportRecall";
 import { BUILDING_EMOJI, BUILDING_NAMES, colors, spacing, UNIT_EMOJI, UNIT_NAMES } from "../../src/theme";
 
 export default function VillageScreen() {
   const { activeVillageId, setActiveVillage } = useGame();
   const { data: villagesData } = useVillages();
-  const { data: village, refetch } = useVillage(activeVillageId);
+  const villageQuery = useVillage(activeVillageId);
+  const { data: village, refetch } = villageQuery;
   const { data: me } = useMe();
   const cancelBuild = useCancelBuild();
+  const cancelCommand = useCancelCommand();
+  const now = useNow();
 
   if (!village) {
-    return <EmptyState title="Loading your village…" body="Raising the palisades." />;
+    return <QueryState query={villageQuery} label="Loading your village…" />;
   }
 
   const villages = villagesData?.villages ?? [];
@@ -30,6 +35,7 @@ export default function VillageScreen() {
 
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: spacing.md }}>
+      <ErrorNotice error={cancelBuild.error ?? cancelCommand.error} />
       {/* Header: name, switcher, coords, points, loyalty (Doc 04 §3.1) */}
       {villages.length > 1 && (
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: spacing.sm }}>
@@ -82,6 +88,7 @@ export default function VillageScreen() {
       )}
 
       {/* Queues card (Doc 04 §3.1) */}
+      <View style={{ marginBottom: spacing.md }}><Button title="Field guide: support, trade and conquest" onPress={() => router.push("/(game)/guide")} /></View>
       <Card>
         <Heading>⏳ Queues</Heading>
         {village.buildQueue.length === 0 && village.trainQueue.length === 0 ? (
@@ -94,7 +101,14 @@ export default function VillageScreen() {
                   {BUILDING_EMOJI[item.buildingType!]} {BUILDING_NAMES[item.buildingType!]} → {item.targetLevel}
                 </Text>
                 <Countdown to={item.completesAt} onComplete={() => void refetch()} />
-                <Pressable onPress={() => confirmCancel(item.id)} style={{ marginLeft: spacing.md }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Cancel ${BUILDING_NAMES[item.buildingType!]} construction`}
+                  disabled={cancelBuild.isPending}
+                  onPress={() => confirmCancel(item.id)}
+                  hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                  style={{ marginLeft: spacing.md, padding: spacing.xs }}
+                >
                   <Text style={{ color: colors.red }}>✕</Text>
                 </Pressable>
               </Row>
@@ -182,6 +196,7 @@ export default function VillageScreen() {
       </Card>
 
       {/* Movements */}
+      {(village.supportSent ?? []).map((support) => <SupportRecall key={support.village.id} support={support} />)}
       {(village.commandsOut.length > 0 || village.returning.length > 0 || village.commandsIn.length > 0) && (
         <Card>
           <Heading>🏃 Movements</Heading>
@@ -200,6 +215,12 @@ export default function VillageScreen() {
                 ➡️ {c.kind} on {c.targetVillage?.name}
               </Text>
               <Countdown to={c.arrivesAt} onComplete={() => void refetch()} />
+              {c.departedAt && now < new Date(c.departedAt).getTime() + 60_000 && (
+                <Button title={`Cancel (${Math.ceil((new Date(c.departedAt).getTime() + 60_000 - now) / 1000)}s)`}
+                  loading={cancelCommand.isPending} onPress={() => Alert.alert("Recall this march?", "Your troops will turn around and travel home.", [
+                    { text: "Keep marching", style: "cancel" }, { text: "Recall march", onPress: () => cancelCommand.mutate(c.id) },
+                  ])} />
+              )}
             </Row>
           ))}
           {village.returning.map((c) => (

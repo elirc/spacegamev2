@@ -1,0 +1,130 @@
+{
+  "date": "2026-09-04",
+  "app": "Warband",
+  "baseCommit": "11522fe",
+  "scope": "Local upgrade of the reviewed working tree; pre-existing changes preserved",
+  "originalFindingsAddressed": 12,
+  "broaderImprovementAreasImplemented": 10,
+  "tests": {
+    "server": {
+      "passed": 83,
+      "failed": 0,
+      "skipped": 0,
+      "files": 8,
+      "log": "upgrade-server-tests.log"
+    },
+    "mobile": {
+      "passed": 26,
+      "failed": 0,
+      "files": 5,
+      "log": "upgrade-mobile-tests.log"
+    },
+    "shared": {
+      "passed": 44,
+      "failed": 0
+    },
+    "unitIntegrationTotal": 153,
+    "browser": {
+      "passed": 3,
+      "failed": 0,
+      "engine": "Installed Google Chrome, fresh headless Playwright contexts",
+      "viewports": [
+        {
+          "width": 390,
+          "height": 844
+        },
+        {
+          "width": 1440,
+          "height": 1000
+        }
+      ],
+      "flows": [
+        "UI registration, construction queue/cancel, screen navigation, guide, logout/login",
+        "March cancellation and partial/full support recall with synthetic database fixtures",
+        "Reports HTTP 503 error display and retry recovery"
+      ],
+      "log": "upgrade-browser-tests.log"
+    },
+    "combinedAutomatedTotal": 156
+  },
+  "checks": {
+    "typecheck": "passed",
+    "eslint": "passed",
+    "prismaValidation": "passed",
+    "freshDatabaseMigrations": {
+      "passed": 8,
+      "databases": [
+        "warband_review",
+        "warband_browser",
+        "warband_smoke"
+      ]
+    },
+    "alliancePreflight": {
+      "passed": true,
+      "database": "warband_browser",
+      "invalidAlliances": 0
+    },
+    "frozenDependencyInstallation": "passed after repairing damaged installation",
+    "exports": {
+      "android": "passed, JavaScript/Hermes bundle",
+      "ios": "passed, JavaScript/Hermes bundle",
+      "web": "passed, static export",
+      "log": "upgrade-final-export.log",
+      "apiTarget": "http://127.0.0.1:3301 (disposable test API; rebuild for deployment)"
+    },
+    "workflowAndMaestroYamlSyntax": "passed",
+    "visualInspection": [
+      "village-phone.png",
+      "map-phone.png",
+      "village-desktop.png"
+    ]
+  },
+  "runtimeProbes": {
+    "realHttpSocketWorker": {
+      "passed": true,
+      "result": "upgrade-live-smoke-results.json"
+    },
+    "unavailablePostgresql": {
+      "authenticatedReadStatus": 503,
+      "refreshStatus": 503,
+      "log": "upgrade-auth-outage.log"
+    },
+    "unavailableRedisProducer": "committed build response, degraded readiness and durable outbox recovery passed in server integration suite",
+    "actualEntrypointWithUnavailableRedis": {
+      "passed": true,
+      "healthStatus": 200,
+      "readinessStatus": 503,
+      "bootMs": 4573,
+      "result": "upgrade-startup-outage-results.json"
+    }
+  },
+  "notValidated": [
+    "Android native compilation/emulator workflow or physical device execution",
+    "iOS native compilation/device execution or release signing",
+    "Real password recovery email gateway delivery",
+    "Real Expo push delivery, native permissions and notification tap routing",
+    "Screen-reader, enlarged-text and keyboard behavior on physical devices",
+    "Every map-to-rally friendly-fire, gameplay and network-failure permutation",
+    "Production data migration, deployment and sustained load/backlog behavior",
+    "Dependency vulnerability audit"
+  ],
+  "deploymentRequirements": [
+    "Back up intended database; resolve legacy alliance/name conflicts; apply migrations",
+    "Use distinct random JWT secrets, deployment API URL and browser CORS origins",
+    "Configure and test recovery mail gateway",
+    "Run native build/device release checks and set measured operational alerts"
+  ],
+  "historicalLimitations": [
+    "Pre-upgrade sprint deadline scores cannot be reconstructed without historical point data",
+    "Legacy access tokens without a session claim retain their original short lifetime",
+    "Expo handoff is best effort; reports remain the durable inbox"
+  ],
+  "committed": false,
+  "deployed": false,
+  "realEmailOrPushSent": false,
+  "cleanup": {
+    "disposableContainersAndVolumesRemoved": true,
+    "testListenersStopped": true,
+    "unrelatedServicesPreserved": true
+  }
+}

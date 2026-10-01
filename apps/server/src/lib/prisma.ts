@@ -11,10 +11,21 @@ export type Tx = Prisma.TransactionClient;
 
 const isRetryableTxError = (err: unknown): boolean => {
   if (err instanceof Prisma.PrismaClientKnownRequestError) {
-    // P2034 = transaction failed due to write conflict or deadlock
-    return err.code === "P2034";
+    // P2034 = transaction failed due to write conflict or deadlock.
+    // P2010 = raw query failed — Prisma wraps $queryRaw errors here with the
+    // Postgres code nested in meta.code. Every row lock in this codebase is a
+    // raw SELECT ... FOR UPDATE, so deadlock victims surface as P2010 +
+    // meta.code 40P01 (deadlock) / 40001 (serialization failure); checking
+    // only the top-level code made the retry below dead code for exactly the
+    // statements that deadlock (verified against a live forced deadlock).
+    if (err.code === "P2034") return true;
+    if (err.code === "P2010") {
+      const nested = (err.meta as { code?: unknown } | undefined)?.code;
+      return nested === "40P01" || nested === "40001";
+    }
+    return false;
   }
-  // raw Postgres deadlock_detected / serialization_failure (from $queryRaw locks)
+  // bare Postgres codes, in case a driver-level error ever escapes unwrapped
   const code = (err as { code?: unknown } | null)?.code;
   return code === "40P01" || code === "40001";
 };

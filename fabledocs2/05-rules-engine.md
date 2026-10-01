@@ -238,8 +238,8 @@ Every signature below is the real exported name. `speed` is the world speed fact
 
 | Function | Definition | Rounding |
 |---|---|---|
-| `productionPerHour(level, speed)` | `level === 0 ? 5 : 30 × 1.163^(level−1) × speed` | none (float; feeds anchors) |
-| `warehouseCapacity(level)` | `floor(1000 × 1.2294^(level−1))` | floor |
+| `productionPerHour(level, speed)` | `level === 0 ? 5 × speed : 30 × 1.163^(level−1) × speed` | none (float; feeds anchors) |
+| `warehouseCapacity(level)` | `level ≤ 0 ? 500 : floor(1000 × 1.2294^(level−1))` | floor (level-0 floor exact) |
 | `farmCapacity(level)` | `240 × level` | exact |
 | `buildCost(base, level)` | per resource: `floor(base × 1.26^(level−1))` | floor each |
 | `buildTimeSec(baseSec, level, hqLevel, speed)` | `floor(baseSec × 1.18^(level−1) × 0.96^hqLevel / speed)` | floor |
@@ -272,7 +272,15 @@ These values are golden. A diff here is a balance change and follows §12.
 | 12 | 157.94 | 9,696 | 2,880 | 25 | 1,124.69 | 142,114 | 6,000 |
 | 13 | 183.69 | 11,921 | 3,120 | | | | |
 
-A level-0 resource field produces 5/hr (× speed) — the "never fully dead" floor.
+Two level-0 floors, both deliberate and both **× nothing but what the table says** (verified
+against `packages/shared/src/formulas.ts`, which v1 hardened in August 2026):
+
+- A level-0 resource field produces `5 × speed`/hr — the "never fully dead" floor. The
+  world-speed factor applies at level 0 too; an implementation that special-cases level 0
+  to a flat 5 breaks fast-world economies (v1 shipped exactly that and fixed it).
+- A level-0 warehouse stores a flat **500** per resource. The curve's domain starts at
+  level 1; evaluating `1000 × 1.2294^(−1)` would silently *under*-cap (≈ 813) — the
+  explicit floor is the contract, not an approximation.
 
 ### 6.3 Buildings — base table and worked curve
 
@@ -372,6 +380,19 @@ the event's slot time.
 | `MERCHANTS_PER_LEVEL` | 2 | `config/market.ts` |
 | `MERCHANT_SPEED_MIN_PER_TILE` | 6 | `config/market.ts` |
 | `MAX_TRADE_RATIO` | 3 (both directions) | `config/market.ts` |
+| `MAX_OPEN_OFFERS_PER_VILLAGE` | 10 | `config/market.ts` |
+| `DIRECT_SEND_DAILY_CAP` | 100,000 per sender→receiver direction per rolling 24 h (v1 reference — superseded by 14 §3.3's scaled caps) | `config/market.ts` |
+
+`DIRECT_SEND_DAILY_CAP` is **live v1's** anti-pushing ceiling: direct sends count in
+full, and an *accepted market offer* counts its **net imbalance** against the same cap
+(balanced trades cost nothing; transfers between one player's own villages are exempt).
+Enforcement is directional — each sender→receiver direction carries its own 100,000;
+B→A is a separate budget. v2 supersedes the flat cap with the scaled design in
+[14 §3.3](14-market-events-economy.md) (`NET_INFLOW_BASE`, `NET_INFLOW_PER_POINT`,
+`PUSH_RATIO`, and the 7-day uphill cap — those constants are rules-owned and live
+here once v2 lands). The cap is a game rule with rules-owned constants; the
+enforcement mechanics (sender-row locking, the 24 h shipment window) belong to
+[14-market-events-economy.md](14-market-events-economy.md) and [09](09-api-and-command-pipeline.md).
 
 ## 7. Units and travel
 
@@ -689,7 +710,8 @@ is not a re-implementation, it is a re-invocation.
   scream if it ever does.
 - **Correctly rounded primitives.** IEEE-754 guarantees `+ − × ÷ sqrt` are bit-exact on
   every conforming engine. `Math.hypot` has **no** such guarantee — hence banned; use
-  `sqrt(dx² + dy²)` (our coordinates are ≤ 2,000, overflow is impossible).
+  `sqrt(dx² + dy²)` (coordinates are validated to 0…1,000 — the max world `size` and the
+  shared map-query bound — so overflow is impossible).
   `Math.pow` with non-integer exponents is also not guaranteed identical across engines;
   within one engine it is deterministic.
 - **Engine pinning.** Authoritative resolution and replay run on the same pinned Node

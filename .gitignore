@@ -9,3 +9,8 @@ coverage/
 .DS_Store
 apps/server/prisma/migrations/**/README.md
 dump.rdb
+dist-ios/
+playwright-report/
+test-results/
+apps/mobile/android/
+apps/mobile/ios/

@@ -91,6 +91,18 @@ minutes: re-read `banned_at` and player existence; disconnect on failure; if
 sockets once, forever — a socket outlived bans on other instances
 (`../fabledocs/anticheat.md` §7.3).
 
+> **v1 status (2026-08, `apps/server/src/lib/socket.ts`).** Live v1's
+> handshake now matches the shape above: one DB query (user + players, the
+> same active-player ordering as the REST preHandler, so sockets can never
+> join a different world's rooms than the API serves), a per-IP rate limit
+> (each accepted handshake costs DB queries), and a 5-sockets-per-player
+> cap. The rate-limit key, when behind a proxy (`TRUST_PROXY`), is the
+> **rightmost** `X-Forwarded-For` hop: standard proxies APPEND the peer
+> they saw, so the leftmost value is attacker-chosen — spoof a fresh IP per
+> connect to bypass the limit, or a victim's IP to consume their bucket.
+> Only the last hop, added by the proxy you trust, is trustworthy. The
+> 5-minute re-validation remains v2-only.
+
 ### 3.3 Emit helpers
 
 `emitToPlayer(playerId, event, payload)`, `emitToAlliance(allianceId, …)`,
@@ -161,9 +173,14 @@ constants, so drift is impossible.
 | `village:attacked` | `{ villageId }` | `["village", id]`, `["commands", id]`, `["warRoom", allianceId]` | `player:` owner |
 | `village:lost` | `{ villageId }` | `["villages"]`, `["village", id]`, `["me"]`, `["commands", id]` | `player:` former owner |
 | `alliance:message` | `{ allianceId }` | `["allianceMessages", id]` | `alliance:` room |
-| `alliance:member-joined` | `{ allianceId }` | `["alliance", id]` | `alliance:` room |
-| `alliance:member-left` | `{ allianceId }` | `["alliance", id]` | `alliance:` room |
+| `alliance:member-joined` | `{ allianceId, playerId }` | `["alliance", id]` | `alliance:` room |
+| `alliance:member-left` | `{ allianceId, playerId }` | `["alliance", id]` | `alliance:` room |
+| `alliance:invited` | `{ allianceId }` | `["invites"]` | `player:` invitee |
+| `alliance:joined` | `{ allianceId }` | `["me"]`, `["alliance", id]`, `["invites"]` | `player:` new member (their invite/application was accepted) |
+| `alliance:kicked` | `{ allianceId }` | `["me"]`, `["alliance", id]`, `["allianceMessages", id]`, `["warRoom", id]`, `["invites"]` | `player:` kicked player — MUST fire **before** room removal (§6) |
+| `alliance:role-changed` | `{ allianceId, playerId }` | `["alliance", id]`, `["me"]` | `alliance:` room (role gates UI actions; the affected player refetches identity) |
 | `alliance:incoming-attack` | `{ allianceId }` | `["warRoom", id]` | `alliance:` room (war-room sharing, [13-alliances-and-social.md](13-alliances-and-social.md)) |
+| `alliance:village-lost` / `alliance:village-captured` | `{ allianceId, villageId }` | `["alliance", id]` | `alliance:` room (conquest ticker) |
 | `world:message` | `{ worldId }` | `["worldChat"]` | `world:` room |
 | `op:updated` | `{ opId, allianceId }` | `["ops", allianceId]`, `["op", opId]` | `alliance:` room |
 
@@ -180,6 +197,17 @@ Rules:
   client refetches `["commands", villageId]` and receives `resolve_at` through
   the read path — where it is computed once, on the 100 ms grid (D4), by the
   server (R1).
+- The `alliance:*` membership family is fully wired in live v1 as of 2026-08
+  (grep `emitToPlayer`/`emitToAlliance` in `apps/server`): `kicked` and
+  `role-changed` are new **server** events from that wave; `invited`, `joined`,
+  and `village-lost`/`-captured` existed earlier but had no **client** handler
+  until the same wave. Each closing a
+  concrete staleness bug: an invite that only appeared after a manual
+  refetch, a promoted player keeping old role-gated UI, a kicked player's
+  frozen alliance screen (its polls 403'd silently). The rows above are those
+  events with payloads reduced to the catalog rule; v1's versions carry a
+  couple of public names (allowed) and one role string (borderline — v2
+  drops it, the client refetches).
 
 ## 5. The watermark and resync protocol
 
@@ -272,11 +300,36 @@ put a socket in a room the handshake would not have chosen — the force-
 disconnect escape hatch exists so that "when in doubt, reconnect and re-derive"
 is always available and always correct.
 
+**Ordering around removal (normative, learned live 2026-08):** any event
+addressed to the player being *removed* fires to their `player:` room
+**before** their sockets leave the `alliance:` room. v1's kick once relied on
+the room-wide `alliance:member-left` broadcast — which the kicked player,
+freshly removed from the room, never received; their app kept rendering a
+frozen alliance UI (its polls 403'd silently) until an unrelated `/me`
+refetch. Hence `alliance:kicked` and the fixed sequence in
+`apps/server/src/routes/alliances.ts`: emit to the player room (plus the
+push), *then* `socketsLeave(old)`, *then* broadcast `member-left` to the
+alliance room. The same rule generalizes to ban and deletion: tell the
+player — if you are going to — before you take away the room or the socket
+that would carry the message.
+
 ## 7. The push notification pipeline
 
 Push exists to bring a player *back* to the app; it is never a data channel.
 Payloads carry a deep-link route and ids, nothing the client renders as game
 state (§4's principle applies here too).
+
+The deep-link `data` contract — live in v1, consumed by the tap router in
+[11 §3.1](11-mobile-client.md):
+
+```ts
+{ screen: "report" | "reports" | "alliance" | "village",
+  reportId?: string, villageId?: string }
+```
+
+A route name and ids, nothing renderable. Unknown `screen` values MUST no-op
+on the client (an old bundle receiving a newer server's payload), which is
+also why the field is a closed string and not a free-form path.
 
 ### 7.1 Transport abstraction
 
@@ -307,6 +360,14 @@ rewrite:
 - **Why both exist:** a coordinated 100-attack wave must cost the defender one
   "Incoming attack!" notification (throttle) and cost the system one token
   lookup and a handful of HTTP calls (batch) — not 100 of each.
+- **Ticket inspection is not optional.** Expo answers each `sendBatch` with
+  per-message tickets *in message order*; a `DeviceNotRegistered` ticket is
+  the `invalidSignal` (§7.1) and MUST prune the token binding. v1 shipped
+  send-and-forget and re-sent to every dead token on every flush forever —
+  fixed 2026-08 (`apps/server/src/lib/push.ts`: tickets aligned to the chunk
+  by index, dead tokens collected, bindings nulled in one update). The v2
+  notifier does the same plus the async receipt check (`getReceipts`), which
+  catches the deaths the synchronous ticket cannot.
 
 ### 7.3 Priority tiers
 
@@ -438,9 +499,11 @@ known at append time.
 | Fan-out | process-local emits | Redis adapter, cluster-wide (D12) |
 | Ban on live sockets | partial (local only) | cluster-wide disconnect + 5-min re-validation |
 | Missed events | narrow curated refetch, no protocol | watermark delta / full resync (§5) |
-| Push throttle | in-memory, `(player, title)` | Redis, `(player, kind)` |
+| Push throttle | in-memory, `(player, title)` (bounded eviction since 2026-08; still per-process — the R0 gap stands) | Redis, `(player, kind)` |
 | Push batching | in-memory array, per process | Redis buffer + leased notifier singleton |
-| Push token | unbound string (hijackable) | `(user, device)` binding, audited, rate-limited |
+| Push token | unbound string (hijackable); dead tokens pruned via ticket inspection since 2026-08 | `(user, device)` binding, audited, rate-limited |
+| Dead-token reaping | `DeviceNotRegistered` tickets prune (2026-08) | same + async receipts |
+| Membership events | `alliance:kicked` / `role-changed` etc., player-room-first ordering (2026-08) | same catalog + 5-min re-validation |
 | Warning pushes | none | `scheduled_event` rows, crash-safe |
 | Lock-screen timers | none | `ILiveTimerSurface` |
 

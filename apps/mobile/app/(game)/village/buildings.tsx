@@ -1,30 +1,39 @@
 import { ScrollView, Text, View } from "react-native";
 import { useBuildOptions, useQueueBuild, useVillage } from "../../../src/api/hooks";
 import { useGame } from "../../../src/stores/game";
-import { formatDuration } from "../../../src/components/Countdown";
-import { Button, Card, CostRow, DisabledReason, Heading, Row } from "../../../src/components/ui";
+import { formatDuration, useNow } from "../../../src/components/Countdown";
+import { interpolateResources } from "../../../src/lib/resources";
+import { Button, Card, CostRow, DisabledReason, ErrorNotice, Heading, QueryState, Row } from "../../../src/components/ui";
 import { BUILDING_EMOJI, BUILDING_NAMES, colors, spacing } from "../../../src/theme";
 
 export default function BuildingsScreen() {
   const { activeVillageId } = useGame();
-  const { data: village } = useVillage(activeVillageId);
-  const { data } = useBuildOptions(activeVillageId);
+  const villageQuery = useVillage(activeVillageId);
+  const { data: village } = villageQuery;
+  const optionsQuery = useBuildOptions(activeVillageId);
+  const { data } = optionsQuery;
   const queueBuild = useQueueBuild(activeVillageId);
+  const now = useNow();
 
-  if (!data || !village) return null;
+  if (!village) return <QueryState query={villageQuery} label="Loading village…" />;
+  if (!data) return <QueryState query={optionsQuery} label="Loading buildings…" />;
   const queueFull = data.queueUsed >= data.queueSlots;
+  // affordability must agree with the interpolated amounts the ResourceBar
+  // shows right above this screen, not the fetch-time snapshot
+  const live = interpolateResources(village, now);
 
   return (
     <ScrollView contentContainerStyle={{ padding: spacing.md }}>
+      <ErrorNotice error={queueBuild.error} />
       <Heading>
         Build queue: {data.queueUsed}/{data.queueSlots} slots
       </Heading>
       {data.options.map((opt) => {
         const affordable =
           opt.cost !== null &&
-          village.wood >= opt.cost.wood &&
-          village.clay >= opt.cost.clay &&
-          village.iron >= opt.cost.iron;
+          live.wood >= opt.cost.wood &&
+          live.clay >= opt.cost.clay &&
+          live.iron >= opt.cost.iron;
         const maxed = opt.targetLevel === null;
         // cost above warehouse cap can never be saved up — different message
         const overCapacity =
@@ -58,7 +67,7 @@ export default function BuildingsScreen() {
                 </Text>
                 {opt.cost && (
                   <View style={{ marginTop: 4 }}>
-                    <CostRow cost={opt.cost} available={village} />
+                    <CostRow cost={opt.cost} available={live} />
                     <Text style={{ color: colors.textDim, fontSize: 11, marginTop: 2 }}>
                       ⏱ {formatDuration((opt.timeSec ?? 0) * 1000)}
                     </Text>
@@ -68,6 +77,8 @@ export default function BuildingsScreen() {
               </View>
               <Button
                 title="Queue"
+                accessibilityLabel={`Queue ${BUILDING_NAMES[opt.type]} upgrade`}
+                testID={`queue-${opt.type}`}
                 disabled={disabled}
                 loading={queueBuild.isPending}
                 onPress={() => queueBuild.mutate(opt.type)}

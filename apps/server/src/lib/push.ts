@@ -63,28 +63,48 @@ async function flushPushes() {
   try {
     const players = await prisma.player.findMany({
       where: { id: { in: [...new Set(batch.map((p) => p.playerId))] } },
-      select: { id: true, user: { select: { expoPushToken: true } } },
+      select: { id: true, worldId: true, user: { select: { bannedAt: true, sessions: { where: { expiresAt: { gt: new Date() } }, select: { devices: { select: { token: true } } } } } } },
     });
-    const tokenByPlayer = new Map(players.map((p) => [p.id, p.user.expoPushToken]));
+    const byPlayer = new Map(players.map((p) => [p.id, p]));
     const messages: ExpoPushMessage[] = [];
     for (const p of batch) {
-      const token = tokenByPlayer.get(p.playerId);
-      if (!token || !Expo.isExpoPushToken(token)) continue;
-      messages.push({
+      const player = byPlayer.get(p.playerId);
+      if (!player || player.user.bannedAt) continue;
+      for (const { token } of player.user.sessions.flatMap((s) => s.devices)) {
+        if (!Expo.isExpoPushToken(token)) continue;
+        messages.push({
         to: token,
         sound: "default",
         title: p.title,
         body: p.body,
-        data: p.data,
+        data: { ...p.data, worldId: player.worldId },
         priority: "high",
       });
+      }
     }
+    const deadTokens = new Set<string>();
     for (const chunk of expo.chunkPushNotifications(messages)) {
       try {
-        await expo.sendPushNotificationsAsync(chunk);
+        // tickets come back in message order — inspect them so dead tokens
+        // are pruned instead of being re-sent on every future flush forever
+        const tickets = await expo.sendPushNotificationsAsync(chunk);
+        tickets.forEach((ticket, i) => {
+          if (
+            ticket.status === "error" &&
+            ticket.details?.error === "DeviceNotRegistered"
+          ) {
+            deadTokens.add(chunk[i].to as string);
+          }
+        });
       } catch (err) {
         console.error("push chunk failed", err);
       }
+    }
+    if (deadTokens.size > 0) {
+      await prisma.pushDevice.deleteMany({
+        where: { token: { in: [...deadTokens] } },
+      });
+      console.log(`push: pruned ${deadTokens.size} dead push token(s)`);
     }
   } catch (err) {
     console.error("push flush failed", err);

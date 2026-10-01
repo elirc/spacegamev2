@@ -37,7 +37,8 @@ job is to insert correct `scheduled_event` rows with server-computed times (D4) 
 What v1 got right here is kept deliberately (03 §12): `gameTx` retry discipline, the
 canonical lock order, the settle/peek split, ON CONFLICT over upsert, DB-loaded authz.
 What v1 got wrong is fixed by design: no idempotency (D9, [06 §3.6](06-protocol-and-contracts.md)),
-in-memory rate limiters (D12), irrevocable refresh tokens, and the N+1 village read.
+in-memory rate limiters (D12), irrevocable refresh tokens, and the N+1 village read (which
+live v1 batched itself in 2026-08 — §3.8 keeps both the story and the numbers).
 
 ## 3. The spec
 
@@ -122,7 +123,7 @@ export const gameTx = async <T>(fn: (tx: Tx) => Promise<T>): Promise<T> => {
     try {
       return await prisma.$transaction(fn, { maxWait: 10_000, timeout: 30_000 });
     } catch (err) {
-      if (attempt < 2 && isRetryable(err)) continue; // P2034, 40P01, 40001
+      if (attempt < 2 && isRetryable(err)) continue; // P2034; P2010 → meta.code 40P01/40001
       throw err;
     }
   }
@@ -130,6 +131,15 @@ export const gameTx = async <T>(fn: (tx: Tx) => Promise<T>): Promise<T> => {
 ```
 
 Normative properties:
+
+- **`isRetryable` MUST unwrap wrapped driver errors.** Prisma 6 reports raw-SQL failures
+  as `P2010` with the Postgres SQLSTATE nested in `meta.code` — and every row lock in this
+  codebase is a raw `SELECT … FOR UPDATE`, so deadlock victims surface exactly there. v1
+  checked only the top-level code, which made its retry **dead code for precisely the
+  statements that deadlock**; nobody noticed until 2026-08, when a forced live deadlock
+  proved it (`apps/server/src/lib/prisma.ts` now unwraps `40P01`/`40001` from `meta.code`).
+  The regression test provokes a real deadlock through the real client — a mocked error
+  object would have "passed" the broken version.
 
 - **READ COMMITTED**, not SERIALIZABLE. Correctness comes from explicit row locks at known
   points, not from optimistic serialization of everything; SERIALIZABLE would convert the
@@ -143,6 +153,12 @@ Normative properties:
   socket emits, no push. Side effects accumulate in an effects list and drain after commit
   (v1's `Effects` pattern, generalized). A rolled-back transaction that already emitted
   "attack incoming" has told a player about an attack that does not exist.
+- **Best-effort work inside a transaction runs under a `SAVEPOINT`.** Tutorial reward
+  grants and the rim-respawn attempt during conquest are cosmetic relative to their host
+  transaction; each executes between `SAVEPOINT`/`RELEASE`, with `ROLLBACK TO SAVEPOINT`
+  on failure — so a broken reward can never abort the intake (or un-fight the battle)
+  that hosts it. v1 learned both instances the hard way in 2026-08
+  (`apps/server/src/services/tutorial.ts`, `workers/handlers.ts` `rim_respawn`).
 
 ### 3.4 The lock canon
 
@@ -159,6 +175,7 @@ clause, retold from v1 (readme §7) because each is a lesson with a scar attache
 | Escalate to the player row when the invariant spans villages | The living-noble cap counts nobles across *all* of a player's villages; one village's row lock cannot enforce it. Two villages training nobles concurrently both passed the cap until noble training locked village *then* player. Same shape: `recomputePoints` locks the player before summing village points, or two concurrent recomputes each sum with the other's uncommitted value and the last writer wins with a stale total. |
 | Lock the alliance row before counting members | Two officers accepting two applications at 39/40 both counted 39. `joinAlliance` locks the `alliance` row first. |
 | Sort ids when locking a set | Two players accepting each other's market offers simultaneously locked (A,B) and (B,A) — deadlock. `acceptOffer` and support-expulsion lock village sets in sorted-id order. The retry in `gameTx` would have papered over this; the sort removes it. |
+| Lock the *player* row before a cross-village aggregate cap | The direct-send 24 h anti-pushing cap aggregated the sender's shipments guarded only by the origin village's lock. Two sends from two different villages of one player serialized on *different* locks — both read 90k/100k, both passed. Since 2026-08 the cap check takes the sender's `Player` row `FOR UPDATE` (village → player, canonical order) so check-and-insert is atomic per player; the offer-accept cap shares the same lock. The noble-cap escalation, rediscovered in the economy. |
 | `INSERT … ON CONFLICT` over Prisma `upsert` inside a transaction | Prisma upsert is find-then-insert; losing the race raises a unique violation that aborts the *entire surrounding transaction* — in v1's case, a whole battle. Raw `ON CONFLICT DO UPDATE` is atomic and race-proof. |
 
 These are regression-tested, not remembered: the M2 suite MUST carry the descendants of
@@ -231,6 +248,11 @@ schedule *is* a table in the same database (D3). Concurrent duplicates that both
 step 6 are broken by the unique `(user_id, key)` constraint: the loser's transaction aborts,
 and its retry finds the winner's stored response at step 4.
 
+(v1's own contract for its window, converged 2026-08: a post-commit scheduling failure
+logs and still returns 2xx — the reconcile sweep recovers within ~60 s; a 500 after commit
+invites the client to retry a committed action. [06 §3.12](06-protocol-and-contracts.md)
+states the client-visible half; v2 deletes the distinction rather than managing it.)
+
 ### 3.7 Write paths, per command family
 
 Each subsection specifies validation (beyond the pipeline), locks, domain rows, and the
@@ -264,8 +286,11 @@ layer loads state, asks `rules`, and stores results — it decides nothing itsel
 **Immediate send** — `POST /commands`
 - Under the origin lock: ownership, per-stack garrison sufficiency (own troops only —
   support is never yours to send), target exists in the same world, not the origin itself,
-  **and not any village you own when kind=ATTACK** — v2 forbids self-attack outright,
-  closing v1's resource-shuttle HOLE (anticheat §3.1); `reason: SELF_ATTACK_FORBIDDEN`.
+  **and not any village you own when kind=ATTACK** — self-attack forbidden outright;
+  `reason: SELF_ATTACK_FORBIDDEN`. Live v1 closed this at send time in 2026-08
+  (`BAD_TARGET`, `apps/server/src/services/commands.ts`): attacking your own village was a
+  lossless, merchant-free resource transfer — empty the garrison, raid with high-carry
+  cavalry — bypassing market capacity *and* the anti-pushing cap (anticheat §3.1).
 - Protection symmetry kept from v1: protected players neither attack nor are attacked;
   v2 also gates SCOUT and SUPPORT on protection (anticheat §11). Scout missions carry only
   scouts; nobles only in attacks.
@@ -311,7 +336,12 @@ transaction — un-double-spendable by construction); merchant availability coun
 offers as reserved (closing v1's over-commit GAP); direct sends and accepted offers both
 write the anti-pushing transfer ledger and enforce the receiver-points cap; accept locks
 both villages in sorted-id order (§3.4). Shipments are `trade_shipment` rows +
-`scheduled_event('trade.arrive' | 'trade.return', …)`.
+`scheduled_event('trade.arrive' | 'trade.return', …)`. The offer-side cap rule is v1's,
+adopted verbatim (2026-08, `apps/server/src/services/market.ts`): an accepted offer counts
+its **net imbalance** between the two players against the same 24 h direct-send cap
+(`PUSHING_CAP`) — balanced trades contribute ~0 so the real market is untouched, own
+villages are exempt. Lopsided offers ("3000 for 1000", sniped all day by an accomplice)
+had been an uncapped transfer channel that recreated exactly the hole the send cap closed.
 
 **Alliance ops** — membership, roles, ops planner: [13-alliances-and-social.md](13-alliances-and-social.md).
 API-side obligations: alliance-row lock for any member-count- or role-invariant mutation;
@@ -324,9 +354,15 @@ alliance-scoped and role-gated.
 resources, and carry the world watermark ([06 §3.8](06-protocol-and-contracts.md)).
 
 **The batched village view — killing v1's named N+1.** v1's `GET /villages` looped a
-per-village view of ~11 queries; a 20-village player cost ~200 queries per poll
-(readme §14.4, anticheat §8.3 — the same bug from the performance and abuse sides). The v2
-design is normative:
+per-village view of ~13 queries; a 10-village player polling every 5 s cost ~130 queries
+per poll — the single largest steady-state DB load in the app (readme §14.4, anticheat
+§8.3 — the same bug from the performance and abuse sides). Live v1 closed it in 2026-08:
+`villageViews` + `peekVillages` batch to **~10 queries total** for any N
+(`apps/server/src/routes/villages.ts`); `/build-options` dropped to 1 query (buildings +
+queue + world speed — it never needed the full view); the REST auth preHandler and the
+socket handshake are 1 query each (user with `players` included); `/me` reads without a
+transaction (a `gameTx` there pinned a pool connection on a polled endpoint). The v2
+design is the same idea taken to its floor, and is normative:
 
 ```
 Query 1: villages          WHERE player_id = ?                      (ids + anchors + coords)
@@ -384,6 +420,16 @@ truth (03 §9); an attacker who can down Redis must not thereby down the game, a
 converts the open window into an operator page. The alarm is mandatory, not optional — fail-
 open without it is just "off."
 
+**Fail-open requires a connection that can fail** — v1's sharpest lesson here (2026-08,
+`apps/server/src/lib/redis.ts`). v1's limiter shared BullMQ's Redis connection, which BullMQ
+requires to run with `maxRetriesPerRequest: null` — every command *queues forever* while
+Redis is down. The limiter's `await` in the request hook therefore never settled, and a
+Redis outage hung **every HTTP request, including `/health`** — the exact self-inflicted
+outage fail-open exists to prevent, caused by connection policy rather than error handling.
+The rule: the rate limiter gets a DEDICATED connection tuned to fail fast (bounded retries,
+no offline queue, short connect timeout) plus skip-on-error, and the queue keeps its
+patient one. One Redis, two connections, two failure philosophies — deliberately.
+
 ### 3.10 Admin surface
 
 - Admin routes live under `/admin`, `auth: "admin"`; role read from the DB per request
@@ -393,12 +439,84 @@ open without it is just "off."
   created_at)` — DDL in [07-data-model.md](07-data-model.md). Sensitive *reads* (player and
   village inspection) are audited too — v1 did this and it is worth keeping. The table is
   append-only at the grant level: the application role has no UPDATE/DELETE on it.
+  Same-transaction is not pedantry: v1 originally wrote the audit row *after* the action's
+  transaction, so a crash in the gap left an applied-but-unaudited admin action (and a 500
+  for an action that had succeeded); fixed 2026-08 (`apps/server/src/routes/admin.ts`) —
+  v2 starts where v1 landed.
 - Sanctions are rows (`sanction` table), not a mutable column: kind (BAN/MUTE), scope
   (account/device/IP), reason, expiry, issuing admin — auditable and appealable, and the
   widened scopes are what make ban evasion cost something
   ([15-security-and-anticheat.md](15-security-and-anticheat.md)).
 - Admin request bodies pass through `.strict()` schemas like everything else; no raw body
   ever reaches a Prisma `data:` argument (anticheat §2's near-miss, closed by construction).
+
+### 3.11 End-to-end trace: one attack, from tap to report
+
+Every doc in this pack owns a slice; this section walks one attack through all of them so
+the seams are visible. Numbers in brackets name the owning doc. Where v1 and v2 diverge,
+both paths are shown — the v1 half is real code you can read today.
+
+**1. The tap [11].** The rally screen (`apps/mobile/app/(game)/village/rally.tsx`) is
+prefilled from the map or a report ("Attack again"); prefills re-apply on *focus*, because
+hidden-tab screens stay mounted and `useState` initializers run once. Selectable units are
+filtered by mission kind (no nobles in support, scouts-only for SCOUT — mirroring the
+server rules so the reject never happens). Unit availability and the travel preview use
+the shared `rules`/`shared` math (`slowestSpeed`/`travelTimeMs`/`totalCarry`) — troop
+sends cost no resources; `interpolateResources` belongs to the build/train screens
+([11 §4](11-mobile-client.md)). On
+"Send," the client mints the idempotency key for this intent (D9; v1: not yet) and POSTs.
+
+**2. Intake [09 §3.6, 06].** `POST /commands` walks the pipeline: version gate, auth (DB
+row, one query), Zod parse, idempotency lookup, rate limit, then the transaction — settle
+the origin (THE village lock), validate under it (ownership re-check, per-stack garrison
+sufficiency over *own* troops, target in-world, `SELF_ATTACK_FORBIDDEN` /v1 `BAD_TARGET`
+for own-village attacks, protection symmetry), deduct units, insert the `command` row with
+denormalized `owner_player_id`, and schedule: v2 inserts
+`scheduled_event('command.arrive', id, slot, seq)` in the same transaction; v1 adds a
+BullMQ job *after* commit under the [06 §3.12] contract (2xx even if the add fails; the
+sweep recovers). Response: `departAt`, `arriveSlot`, `seq` — the client renders these and
+nothing local.
+
+**3. The defender learns [10].** Post-commit effects drain: `command:incoming` to the
+defender's `player:` room, `alliance:incoming-attack` to their war room if they share
+incomings, and a tier-0 push. Payloads are invalidation signals; the defender's client
+refetches and renders the arrival slot from the read path.
+
+**4. The landing [08].** At the slot, the resolver claims the event (v1: the BullMQ job
+fires `handleCommandArrive`, which walks the village's due list in
+`(arrivesAt, departedAt, id)` order under atomic claims + row locks). First check, learned
+in 2026-08: **did the attacker capture this village mid-flight?** Then the attack bounces
+home without a battle — a SYSTEM report (`kind: "attack-bounced"`) and a RETURN command,
+because resolving a battle against yourself corrupts loyalty and support math. Otherwise:
+settle the **target** village (v1: as of `now()`; v2: as-of the slot — the origin is
+read, not settled; loot lands home later via the RETURN), ask `rules` for the battle,
+apply per-stack casualties
+(support losses attributed to each supporter), roll loyalty on a surviving-noble hit. On
+capture: own garrison deleted, foreign support expelled home, the captured village's
+support stationed *elsewhere* deleted and its in-flight SUPPORT cancelled (ownership is
+derived via the source village — leaving the rows would let the conqueror recall the old
+owner's troops), train queue zeroed, `recomputePoints` for the village and
+`recomputePlayerPoints` for the loser, rim-respawn under a `SAVEPOINT` if it was their
+last village.
+
+**5. Reports and signals [10].** Both sides get a full BATTLE report — the defender even
+when captured (plus the CONQUEST notice; the "Village lost!" push already covers it, so no
+duplicate battle push). Effects drain after commit: `command:resolved` and `report:new` to
+the attacker, `report:new` + `village:attacked` to the defender — plus `village:lost`
+and a second `report:new` (the CONQUEST notice) when the village is captured —
+alliance-room notices on capture, pushes with deep-link data
+(`{ screen: "report", reportId }` for battle reports; the capture push deep-links to
+the inbox, `{ screen: "reports" }`).
+
+**6. Back on the phone [11].** If the app is live, the signals invalidate query keys and
+the report list refetches. If not, the push arrives; the tap deep-links to the report
+detail (cold-start and listener paths deduped by notification id). The survivors' RETURN
+command is already marching — its arrival re-runs steps 4–6 in miniature: deposit loot,
+merge garrison, `resources:sync`.
+
+The exercise for the reader: mark, at every step, which failure is retried (same key),
+which is contractually silent (post-commit scheduling), and which is impossible by
+construction in v2 but managed by contract in v1. That map *is* this pack.
 
 ## 4. Design notes
 
@@ -431,11 +549,18 @@ a denial-of-service the operator inflicts on themselves. The bounded downside (l
 for minutes, alarmed) is strictly better. Auth endpoints are the debatable case; they stay
 fail-open because argon2 cost is the real bottleneck there and the alarm page is fast.
 
-**v1 scorecard for this document:** kept — buildApp/test-constructibility, gameTx constants,
-lock canon, settle/peek, dummy-hash login, DB-loaded authz, audited admin. Fixed —
-idempotency (none → D9), refresh revocation (GAP → jti allowlist + family reuse detection),
-rate limits (in-memory → Redis buckets + daily budget), `GET /villages` (N+1 → 7 fixed
-queries), self-attack (HOLE → forbidden), commit-then-schedule window (gone by D3).
+**v1 scorecard for this document:** kept — buildApp/test-constructibility, gameTx constants
+(now with the P2010 unwrap, §3.3), lock canon (now including the player-row cap lock,
+§3.4), settle/peek, dummy-hash login, DB-loaded authz, audited admin (same-tx since
+2026-08). Fixed in v1 itself by the 2026-08 waves and carried forward — self-attack
+(HOLE → `BAD_TARGET` at send time), `GET /villages` (N+1 → ~10 batched queries; v2 takes
+it to 7), offer-side pushing cap (`PUSHING_CAP`), HTTP rate limits (Redis-backed on a
+dedicated fail-fast connection as of 2026-08 — §3.9; the command window, handshake/chat
+limiters, and push throttle remain per-process). Fixed only by v2's design — idempotency
+(none → D9), refresh revocation (GAP → jti allowlist + family reuse detection), rate
+limiting completed (token buckets, per-village keys, the daily budget),
+commit-then-schedule window (managed
+by contract in v1, [06 §3.12](06-protocol-and-contracts.md); *gone* by D3).
 
 ## 5. Common mistakes
 

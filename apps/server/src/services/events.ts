@@ -4,6 +4,7 @@ import { scheduleGameJob } from "../lib/queues";
 import { addMs, msUntil, now } from "../lib/time";
 import { depositResources } from "./economy";
 import { createReport, notifyReport } from "./reports";
+import { emitToWorld } from "../lib/socket";
 
 /** How event progress is earned, per type. */
 export type ProgressKind = "LOOT" | "BARB_WIN" ;
@@ -40,8 +41,14 @@ export async function recordEventProgress(
         .map(([type]) => type) },
     },
     select: { id: true },
+    orderBy: { id: "asc" },
   });
   for (const event of events) {
+    // Finalization locks this same row. Recheck after acquiring it so an
+    // in-flight battle cannot change an already frozen result.
+    await tx.$queryRaw`SELECT id FROM "Event" WHERE id = ${event.id} FOR UPDATE`;
+    const active = await tx.event.findFirst({ where: { id: event.id, status: "ACTIVE", endsAt: { gt: now() } }, select: { id: true } });
+    if (!active) continue;
     // Atomic upsert. Prisma's upsert is find-then-insert under the hood; a
     // concurrent first-score race would raise a unique violation and — because
     // we're inside the battle transaction — leave the tx aborted, killing the
@@ -56,29 +63,60 @@ export async function recordEventProgress(
 
 /** event.start worker: activate + snapshot POINTS_SPRINT baselines. */
 export async function handleEventStart(eventId: string) {
-  const claimed = await prisma.event.updateMany({
-    where: { id: eventId, status: "SCHEDULED" },
-    data: { status: "ACTIVE" },
-  });
-  if (claimed.count === 0) return null; // idempotent
-  const event = await prisma.event.findUniqueOrThrow({ where: { id: eventId } });
+  // Claim and baseline snapshot commit in ONE transaction (same reasoning as
+  // handleEventEnd): a crash between them would leave the event ACTIVE with no
+  // baseline rows, so a sprint would run with no participants — and the
+  // idempotency check would block the retry from repairing it.
+  return gameTx(async (tx) => {
+    const claimed = await tx.event.updateMany({
+      where: { id: eventId, status: "SCHEDULED" },
+      data: { status: "ACTIVE" },
+    });
+    if (claimed.count === 0) return null; // idempotent
+    const event = await tx.event.findUniqueOrThrow({ where: { id: eventId } });
 
-  if (event.type === "POINTS_SPRINT") {
-    const players = await prisma.player.findMany({
-      where: { worldId: event.worldId },
-      select: { id: true, points: true },
-    });
-    await prisma.eventScore.createMany({
-      data: players.map((p) => ({ eventId, playerId: p.id, baseline: p.points })),
-      skipDuplicates: true,
-    });
-  }
-  return event;
+    if (event.type === "POINTS_SPRINT") {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`points:${event.worldId}`}, 0))`;
+      await tx.$executeRaw`
+        INSERT INTO "EventScore" (id, "eventId", "playerId", baseline, score)
+        SELECT gen_random_uuid()::text, ${eventId}, p.id,
+          p.points - COALESCE((SELECT SUM(c.delta) FROM "PointChange" c WHERE c."playerId" = p.id AND c."occurredAt" >= ${event.startsAt}), 0), 0
+        FROM "Player" p WHERE p."worldId" = ${event.worldId}
+        ON CONFLICT ("eventId", "playerId") DO NOTHING`;
+    }
+    return event;
+  });
+}
+
+/**
+ * Baseline rows for a player created AFTER a sprint started (register/join
+ * mid-event) — without one the standings join skips them and they can never
+ * score. Runs inside the caller's player-creation tx.
+ */
+export async function seedSprintBaselines(tx: Tx, worldId: string, playerId: string) {
+  const at = now();
+  const events = await tx.event.findMany({
+    where: { worldId, type: "POINTS_SPRINT", status: { in: ["ACTIVE", "SCHEDULED"] }, startsAt: { lte: at }, endsAt: { gt: at } },
+    select: { id: true },
+  });
+  if (events.length === 0) return;
+  const player = await tx.player.findUniqueOrThrow({
+    where: { id: playerId },
+    select: { points: true },
+  });
+  await tx.eventScore.createMany({
+    data: events.map((e) => ({ eventId: e.id, playerId, baseline: player.points })),
+    skipDuplicates: true,
+  });
 }
 
 /** Live standings (top N). Accepts a tx so event.end can read inside its own. */
 export async function eventStandings(eventId: string, limit = 10, db: Tx | typeof prisma = prisma) {
   const event = await db.event.findUniqueOrThrow({ where: { id: eventId } });
+  if (event.status === "FINISHED") {
+    const scores = await db.eventScore.findMany({ where: { eventId, finalRank: { not: null } }, orderBy: { finalRank: "asc" }, take: limit });
+    return scores.map((s) => ({ playerId: s.playerId, name: s.finalName ?? "Former player", score: s.score }));
+  }
   if (event.type === "POINTS_SPRINT") {
     // DB-side join + sort + limit. The previous implementation loaded EVERY
     // EventScore row and EVERY matching player into JS per request — on a
@@ -89,17 +127,17 @@ export async function eventStandings(eventId: string, limit = 10, db: Tx | typeo
     >`
       SELECT es."playerId",
              p."name",
-             GREATEST(0, p."points" - es."baseline")::int AS score
+             GREATEST(0, p."points" - es."baseline" - COALESCE((SELECT SUM(c.delta) FROM "PointChange" c WHERE c."playerId" = p.id AND c."occurredAt" >= ${event.endsAt}), 0))::int AS score
       FROM "EventScore" es
       JOIN "Player" p ON p."id" = es."playerId"
       WHERE es."eventId" = ${eventId}
-      ORDER BY (p."points" - es."baseline") DESC, es."playerId"
+      ORDER BY score DESC, es."playerId"
       LIMIT ${limit}`;
     return rows.map((r) => ({ playerId: r.playerId, name: r.name, score: r.score }));
   }
   const scores = await db.eventScore.findMany({
     where: { eventId, score: { gt: 0 } },
-    orderBy: { score: "desc" },
+    orderBy: [{ score: "desc" }, { playerId: "asc" }],
     take: limit,
   });
   const players = await db.player.findMany({
@@ -131,6 +169,18 @@ export async function handleEventEnd(eventId: string) {
     });
     if (claimed.count === 0) return null;
     const event = await tx.event.findUniqueOrThrow({ where: { id: eventId } });
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`points:${event.worldId}`}, 0))`;
+    if (event.type === "POINTS_SPRINT") {
+      await tx.$executeRaw`
+        UPDATE "EventScore" es SET score = GREATEST(0, p.points - es.baseline -
+          COALESCE((SELECT SUM(c.delta) FROM "PointChange" c WHERE c."playerId" = p.id AND c."occurredAt" >= ${event.endsAt}), 0))
+        FROM "Player" p WHERE es."playerId" = p.id AND es."eventId" = ${eventId}`;
+    }
+    await tx.$executeRaw`
+      UPDATE "EventScore" es SET "finalRank" = ranked.rank, "finalName" = ranked.name
+      FROM (SELECT s.id, p.name, ROW_NUMBER() OVER (ORDER BY s.score DESC, s."playerId")::int AS rank
+        FROM "EventScore" s JOIN "Player" p ON p.id = s."playerId" WHERE s."eventId" = ${eventId}) ranked
+      WHERE es.id = ranked.id`;
     const standings = await eventStandings(eventId, 3, tx);
 
     const shares = [0.5, 0.3, 0.2];
@@ -172,6 +222,7 @@ export async function handleEventEnd(eventId: string) {
     return { event, notifications };
   });
   if (!result) return null;
+  emitToWorld(result.event.worldId, "event:changed", { eventId });
   // side effects only after commit
   for (const n of result.notifications) {
     notifyReport(n.playerId, n.report, {
@@ -245,7 +296,9 @@ export async function createEvent(params: {
       prizeIron: params.prizeIron,
     },
   });
-  await scheduleGameJob("event.start", event.id, msUntil(startsAt));
-  await scheduleGameJob("event.end", event.id, msUntil(endsAt));
+  await Promise.allSettled([
+    scheduleGameJob("event.start", event.id, msUntil(startsAt)),
+    scheduleGameJob("event.end", event.id, msUntil(endsAt)),
+  ]);
   return event;
 }

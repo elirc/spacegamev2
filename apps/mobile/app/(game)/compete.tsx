@@ -3,7 +3,7 @@ import { Pressable, ScrollView, Text, View } from "react-native";
 import { EVENT_LABELS } from "@warband/shared";
 import { useEvents, useMe, useRankings } from "../../src/api/hooks";
 import { Countdown } from "../../src/components/Countdown";
-import { Button, Card, EmptyState, Row } from "../../src/components/ui";
+import { Button, Card, EmptyState, QueryState, Row } from "../../src/components/ui";
 import { colors, spacing } from "../../src/theme";
 
 export default function CompeteScreen() {
@@ -35,9 +35,11 @@ export default function CompeteScreen() {
 }
 
 function EventsTab() {
-  const { data } = useEvents();
+  const query = useEvents();
+  const { data } = query;
   const { data: me } = useMe();
   const events = data?.events ?? [];
+  if (!data) return <QueryState query={query} label="Loading events…" />;
 
   return (
     <ScrollView contentContainerStyle={{ padding: spacing.md }}>
@@ -116,8 +118,17 @@ function EventsTab() {
 function RankingsTab() {
   const { data: me } = useMe();
   const [type, setType] = useState<"players" | "alliances">("players");
-  const { data, fetchNextPage, hasNextPage } = useRankings(type);
-  const rows = data?.pages.flatMap((p) => p.rankings) ?? [];
+  const query = useRankings(type);
+  const { data, fetchNextPage, hasNextPage } = query;
+  if (!data) return <QueryState query={query} label="Loading rankings…" />;
+  // offset paging can repeat a row across pages when standings shift between
+  // fetches — dedupe by id (keep first occurrence) so React keys stay unique
+  const seen = new Set<string>();
+  const rows = (data?.pages.flatMap((p) => p.rankings) ?? []).filter((r) => {
+    if (seen.has(r.id)) return false;
+    seen.add(r.id);
+    return true;
+  });
 
   return (
     <ScrollView contentContainerStyle={{ padding: spacing.md }}>

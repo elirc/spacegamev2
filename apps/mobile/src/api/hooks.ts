@@ -6,6 +6,8 @@ import {
 } from "@tanstack/react-query";
 import { api } from "./client";
 import { reconnectSocket } from "../socket";
+import { useGame } from "../stores/game";
+import { useSession } from "../stores/session";
 import type {
   BuildOption,
   EventRow,
@@ -101,6 +103,16 @@ export const useSendCommand = () => {
   });
 };
 
+export const useCancelCommand = () => {
+  const qc = useQueryClient();
+  return useMutation({ mutationFn: (id: string) => api(`/commands/${id}`, { method: "DELETE" }), onSuccess: () => invalidateVillage(qc) });
+};
+export const useRecallSupport = () => {
+  const qc = useQueryClient();
+  return useMutation({ mutationFn: (body: { villageId: string; originVillageId: string; units?: Record<string, number> }) =>
+    api("/commands/recall-support", { method: "POST", body }), onSuccess: () => invalidateVillage(qc) });
+};
+
 export const useMap = (x: number, y: number, radius = 8) =>
   useQuery({
     queryKey: ["map", x, y, radius],
@@ -131,7 +143,11 @@ export const useMarkReportRead = () => {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => api(`/reports/${id}`, { method: "PATCH", body: {} }),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["reports"] }),
+    onSuccess: (_data, id) => {
+      // keep the detail cache in agreement so re-opening doesn't re-PATCH
+      qc.setQueryData<ReportRow>(["report", id], (old) => (old ? { ...old, read: true } : old));
+      void qc.invalidateQueries({ queryKey: ["reports"] });
+    },
   });
 };
 
@@ -244,6 +260,83 @@ export const useAnswerInvite = () => {
   });
 };
 
+// Pending applications for my alliance (officers/leaders only — server 403s otherwise)
+export const useAllianceApplications = (id: string | null) =>
+  useQuery({
+    queryKey: ["alliance-applications", id],
+    queryFn: () =>
+      api<{
+        applications: Array<{ id: string; player: { id: string; name: string; points: number } }>;
+      }>(`/alliances/${id}/applications`),
+    enabled: !!id,
+  });
+
+// Accept/decline an application to my alliance (same endpoints as invites —
+// the server routes on invite kind + caller role)
+export const useAnswerApplication = (allianceId: string | null) => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { id: string; accept: boolean }) =>
+      api(`/invites/${input.id}/${input.accept ? "accept" : "decline"}`, { method: "POST", body: {} }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["alliance-applications", allianceId] });
+      void qc.invalidateQueries({ queryKey: ["alliance", allianceId] });
+      void qc.invalidateQueries({ queryKey: ["me"] });
+      void qc.invalidateQueries({ queryKey: ["invites"] });
+    },
+  });
+};
+
+// Server inviteSchema takes { playerName } — invites are addressed by name
+export const useInviteToAlliance = (allianceId: string | null) =>
+  useMutation({
+    mutationFn: (playerName: string) =>
+      api(`/alliances/${allianceId}/invites`, { method: "POST", body: { playerName } }),
+  });
+
+export const useLeaveAlliance = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (allianceId: string) =>
+      api(`/alliances/${allianceId}/leave`, { method: "POST", body: {} }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["me"] });
+      void qc.invalidateQueries({ queryKey: ["alliance"] });
+      void qc.invalidateQueries({ queryKey: ["alliances"] });
+      void qc.invalidateQueries({ queryKey: ["invites"] });
+    },
+  });
+};
+
+export const useKickMember = (allianceId: string | null) => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (playerId: string) =>
+      api(`/alliances/${allianceId}/members/${playerId}`, { method: "DELETE" }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["alliance", allianceId] });
+      void qc.invalidateQueries({ queryKey: ["alliances"] });
+    },
+  });
+};
+
+// Leader only: promote/demote OFFICER↔MEMBER or transfer LEADER
+export const useSetMemberRole = (allianceId: string | null) => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { playerId: string; role: "LEADER" | "OFFICER" | "MEMBER" }) =>
+      api(`/alliances/${allianceId}/members/${input.playerId}`, {
+        method: "PATCH",
+        body: { role: input.role },
+      }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["alliance", allianceId] });
+      // transferring leadership changes my own role
+      void qc.invalidateQueries({ queryKey: ["me"] });
+    },
+  });
+};
+
 // ── Worlds ───────────────────────────────────────────────────────────────────
 
 export const useWorlds = () =>
@@ -253,8 +346,12 @@ export const useJoinWorld = () => {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (input: { worldId: string; playerName: string }) =>
-      api(`/worlds/${input.worldId}/join`, { method: "POST", body: { playerName: input.playerName } }),
-    onSuccess: () => {
+      api<{ player: { id: string; worldId: string } }>(`/worlds/${input.worldId}/join`, { method: "POST", body: { playerName: input.playerName } }),
+    onSuccess: async (data) => {
+      // reset only after the server confirms — resetting before the request
+      // lets the layout effect re-adopt a village from the old world's cache
+      useGame.getState().reset();
+      await useSession.getState().setWorld(data.player.worldId, data.player.id);
       qc.clear(); // whole context changes worlds
       reconnectSocket(); // rejoin socket rooms for the new world
     },
@@ -264,8 +361,10 @@ export const useJoinWorld = () => {
 export const useSwitchWorld = () => {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (worldId: string) => api(`/worlds/${worldId}/switch`, { method: "POST", body: {} }),
-    onSuccess: () => {
+    mutationFn: (worldId: string) => api<{ player: { id: string; worldId: string } }>(`/worlds/${worldId}/switch`, { method: "POST", body: {} }),
+    onSuccess: async (data) => {
+      useGame.getState().reset();
+      await useSession.getState().setWorld(data.player.worldId, data.player.id);
       qc.clear();
       reconnectSocket();
     },

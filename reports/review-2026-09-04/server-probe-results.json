@@ -1,0 +1,80 @@
+{
+  "unauthenticatedMe": 401,
+  "foreignVillage": 403,
+  "nonAdmin": 403,
+  "finishedSprint": {
+    "status": "FINISHED",
+    "before": [
+      {
+        "playerId": "29ba597c-f6e8-476b-b7ef-0562df76ddff",
+        "name": "Alphamtnekaek",
+        "score": 100
+      }
+    ],
+    "after": [
+      {
+        "playerId": "29ba597c-f6e8-476b-b7ef-0562df76ddff",
+        "name": "Alphamtnekaek",
+        "score": 200
+      }
+    ]
+  },
+  "concurrentAllianceCreate": {
+    "responses": [
+      {
+        "status": 201,
+        "body": {
+          "alliance": {
+            "id": "70525d96-eb98-4ce1-94d5-e140b60117cd",
+            "worldId": "f1c8de88-cbdc-4d6a-9571-10735ca32c35",
+            "tag": "ONE",
+            "name": "Review ONE",
+            "description": "",
+            "createdAt": "2026-09-04T20:24:50.768Z"
+          }
+        }
+      },
+      {
+        "status": 201,
+        "body": {
+          "alliance": {
+            "id": "4a140a92-0620-4f0b-a853-1c6a66fc48ef",
+            "worldId": "f1c8de88-cbdc-4d6a-9571-10735ca32c35",
+            "tag": "TWO",
+            "name": "Review TWO",
+            "description": "",
+            "createdAt": "2026-09-04T20:24:50.772Z"
+          }
+        }
+      }
+    ],
+    "alliances": [
+      {
+        "id": "4a140a92-0620-4f0b-a853-1c6a66fc48ef",
+        "tag": "TWO",
+        "_count": {
+          "members": 1
+        }
+      },
+      {
+        "id": "70525d96-eb98-4ce1-94d5-e140b60117cd",
+        "tag": "ONE",
+        "_count": {
+          "members": 0
+        }
+      }
+    ]
+  },
+  "concurrentLeadership": {
+    "statuses": [
+      200,
+      200
+    ],
+    "leaders": 2
+  },
+  "pushAfterLogout": {
+    "status": 204,
+    "tokenRetained": true,
+    "usersWithSameToken": 2
+  }
+}

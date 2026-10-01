@@ -83,3 +83,32 @@ jobs:
 
       - name: Mobile tests
         run: pnpm --filter @warband/mobile test
+
+      - name: Android and browser bundles
+        env:
+          EXPO_PUBLIC_API_URL: http://127.0.0.1:3301
+        run: pnpm --filter @warband/mobile build
+
+      - name: iOS JavaScript bundle
+        run: pnpm --filter @warband/mobile build:ios
+
+      - name: Browser engine
+        run: pnpm --filter @warband/mobile exec playwright install --with-deps chromium
+
+      - name: Browser end-to-end flows
+        env:
+          DATABASE_URL: postgresql://warband:warband@localhost:5432/warband_e2e
+          REDIS_URL: redis://localhost:6379/1
+          PGPASSWORD: warband
+        run: |
+          psql -h localhost -U warband -d postgres -c 'CREATE DATABASE warband_e2e'
+          pnpm --filter @warband/server db:deploy
+          pnpm --filter @warband/mobile test:e2e
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-test-results
+          path: |
+            apps/mobile/playwright-report
+            apps/mobile/test-results

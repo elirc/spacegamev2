@@ -14,7 +14,7 @@ import { api } from "../../../src/api/client";
 import type { MapVillage } from "../../../src/api/types";
 import { useGame } from "../../../src/stores/game";
 import { Countdown } from "../../../src/components/Countdown";
-import { Button, Card, DisabledReason, EmptyState, Heading, Row } from "../../../src/components/ui";
+import { Button, Card, DisabledReason, EmptyState, Heading, QueryState, Row } from "../../../src/components/ui";
 import { colors, spacing } from "../../../src/theme";
 
 const numInput = {
@@ -38,7 +38,7 @@ function TripleInput({
       {(["wood", "clay", "iron"] as const).map((k) => (
         <View key={k} style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
           <Text>{k === "wood" ? "🪵" : k === "clay" ? "🧱" : "⛏️"}</Text>
-          <TextInput
+          <TextInput accessibilityLabel="0"
             style={numInput}
             keyboardType="number-pad"
             placeholder="0"
@@ -60,8 +60,10 @@ const toNums = (v: Record<string, string>) => ({
 
 export default function MarketScreen() {
   const { activeVillageId } = useGame();
-  const { data: village } = useVillage(activeVillageId);
-  const { data: market } = useMarket(activeVillageId);
+  const villageQuery = useVillage(activeVillageId);
+  const { data: village } = villageQuery;
+  const marketQuery = useMarket(activeVillageId);
+  const { data: market } = marketQuery;
   const offers = useMarketOffers();
   const createOffer = useCreateOffer(activeVillageId);
   const cancelOffer = useCancelOffer();
@@ -74,7 +76,7 @@ export default function MarketScreen() {
   const [sendCoords, setSendCoords] = useState({ x: "", y: "" });
   const [error, setError] = useState<string | null>(null);
 
-  if (!village) return null;
+  if (!village) return <QueryState query={villageQuery} label="Loading village…" />;
   if (village.buildings.MARKET < 1) {
     return (
       <EmptyState
@@ -83,7 +85,7 @@ export default function MarketScreen() {
       />
     );
   }
-  if (!market) return null;
+  if (!market) return <QueryState query={marketQuery} label="Loading market…" />;
 
   const offerRows = offers.data?.pages.flatMap((p) => p.offers) ?? [];
   const onError = (err: unknown) => setError(err instanceof Error ? err.message : "Failed");
@@ -144,7 +146,7 @@ export default function MarketScreen() {
         <Heading>🎁 Send resources</Heading>
         <TripleInput value={sendIn} onChange={setSendIn} />
         <Row style={{ gap: spacing.sm, marginVertical: spacing.sm }}>
-          <TextInput
+          <TextInput accessibilityLabel="x"
             style={{ ...numInput, flex: 1 }}
             keyboardType="number-pad"
             placeholder="x"
@@ -152,7 +154,7 @@ export default function MarketScreen() {
             value={sendCoords.x}
             onChangeText={(t) => setSendCoords((c) => ({ ...c, x: t }))}
           />
-          <TextInput
+          <TextInput accessibilityLabel="y"
             style={{ ...numInput, flex: 1 }}
             keyboardType="number-pad"
             placeholder="y"

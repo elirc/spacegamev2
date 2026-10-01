@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
@@ -8,11 +8,6 @@ import { useGame } from "../src/stores/game";
 import { connectSocket, disconnectSocket } from "../src/socket";
 import { colors } from "../src/theme";
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: { retry: 1, refetchOnWindowFocus: true },
-  },
-});
 
 // TanStack Query refetch-on-focus for React Native
 function onAppStateChange(status: AppStateStatus) {
@@ -20,7 +15,14 @@ function onAppStateChange(status: AppStateStatus) {
 }
 
 export default function RootLayout() {
-  const { hydrate, hydrated, accessToken } = useSession();
+  const { hydrate, hydrated, accessToken, generation, worldId } = useSession();
+  // Distinct caches and observers for each account/world context.
+  const queryClient = useMemo(() => new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: true } } }), [generation, worldId]);
+  useEffect(() => {
+    disconnectSocket();
+    if (accessToken) connectSocket(queryClient);
+    return () => { disconnectSocket(); queryClient.clear(); };
+  }, [queryClient]);
 
   useEffect(() => {
     void hydrate();
@@ -39,7 +41,7 @@ export default function RootLayout() {
       queryClient.clear();
       useGame.getState().reset();
     }
-  }, [accessToken]);
+  }, [accessToken, queryClient]);
   // tear the socket down only when the app root unmounts, not on every token change
   useEffect(() => () => disconnectSocket(), []);
 
@@ -49,6 +51,7 @@ export default function RootLayout() {
     <QueryClientProvider client={queryClient}>
       <StatusBar style="light" />
       <Stack
+        key={`${generation}:${worldId ?? "default"}`}
         screenOptions={{
           headerShown: false,
           contentStyle: { backgroundColor: colors.bg },

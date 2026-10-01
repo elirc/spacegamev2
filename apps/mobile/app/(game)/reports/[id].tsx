@@ -3,7 +3,7 @@ import { ScrollView, Text, View } from "react-native";
 import { router, useLocalSearchParams } from "expo-router";
 import { useMarkReportRead, useReport } from "../../../src/api/hooks";
 import { useGame } from "../../../src/stores/game";
-import { Button, Card, Heading, Row } from "../../../src/components/ui";
+import { Button, Card, Heading, QueryState, Row } from "../../../src/components/ui";
 import { colors, spacing, UNIT_EMOJI, UNIT_NAMES } from "../../../src/theme";
 
 type Units = Record<string, number>;
@@ -47,7 +47,8 @@ function UnitTable({ label, sent, losses, survivors }: {
 
 export default function ReportDetail() {
   const { id } = useLocalSearchParams<{ id: string }>();
-  const { data: report } = useReport(id ?? null);
+  const query = useReport(id ?? null);
+  const { data: report } = query;
   const markRead = useMarkReportRead();
   const { setRallyPrefill } = useGame();
 
@@ -57,9 +58,10 @@ export default function ReportDetail() {
     // per report, not on every markRead identity change
   }, [report?.id]);
 
-  if (!report) return null;
+  if (!report) return <QueryState query={query} label="Loading report…" />;
   const p = report.payload as Record<string, never> & {
     attackerWon?: boolean;
+    perspective?: string;
     luck?: number;
     wallLevel?: number;
     loyalty?: { hit: number; after: number; captured: boolean } | number | null;
@@ -75,6 +77,21 @@ export default function ReportDetail() {
     body?: string;
     title?: string;
     barbarians?: Array<{ name: string; x: number; y: number; points: number }>;
+    // SUPPORT (workers/handlers.ts): support-arrived / support-received / support-losses
+    // SCOUT defender side (workers/handlers.ts): kind "scouted" with by/origin/target
+    kind?: string;
+    from?: string;
+    origin?: { id: string; name: string; x: number; y: number };
+    losses?: Units;
+    // CONQUEST: village-lost
+    village?: { id: string; name: string; x: number; y: number };
+    by?: string | null;
+    // TRADE: delivery
+    to?: string;
+    wood?: number;
+    clay?: number;
+    iron?: number;
+    lostToCapacity?: { wood: number; clay: number; iron: number };
   };
 
   const attackAgain = () => {
@@ -94,7 +111,14 @@ export default function ReportDetail() {
       <Heading>
         {report.type === "BATTLE"
           ? `${p.attackerName} ⚔️ ${p.defenderName} — ${p.target?.name} (${p.target?.x}|${p.target?.y})`
-          : (p.title ?? report.type)}
+          : (p.title ??
+            {
+              SCOUT: "🔭 Scout report",
+              SUPPORT: "🛡️ Support report",
+              CONQUEST: "👑 Conquest",
+              TRADE: "⚖️ Trade delivery",
+            }[report.type] ??
+            report.type)}
       </Heading>
       <Text style={{ color: colors.textDim, marginBottom: spacing.md, fontSize: 12 }}>
         {new Date(report.createdAt).toLocaleString()} · data ages — scout again for fresh intel
@@ -126,7 +150,7 @@ export default function ReportDetail() {
               </Text>
             </Card>
           )}
-          {p.target && <Button title="⚔️ Attack again" onPress={attackAgain} />}
+          {p.target && p.perspective === "attacker" && <Button title="⚔️ Attack again" onPress={attackAgain} />}
         </>
       )}
 
@@ -167,6 +191,95 @@ export default function ReportDetail() {
           )}
           {p.target && <Button title="⚔️ Attack" onPress={attackAgain} />}
         </>
+      )}
+
+      {report.type === "SCOUT" && p.kind === "scouted" && (
+        <Card style={{ borderColor: colors.amber }}>
+          <Text style={{ color: colors.amber, fontWeight: "800" }}>You were scouted</Text>
+          <Text style={{ color: colors.text, marginTop: 4 }}>
+            🔭 {p.by ?? "An unknown enemy"} scouted{" "}
+            {p.target ? `${p.target.name} (${p.target.x}|${p.target.y})` : "your village"}
+            {p.origin ? ` from ${p.origin.name} (${p.origin.x}|${p.origin.y})` : ""}.
+          </Text>
+        </Card>
+      )}
+
+      {report.type === "SUPPORT" && (
+        <>
+          <Card>
+            {p.kind === "support-arrived" && p.target && (
+              <Text style={{ color: colors.text }}>
+                🛡️ Your support arrived at {p.target.name} ({p.target.x}|{p.target.y}) and joined
+                the garrison.
+              </Text>
+            )}
+            {p.kind === "support-received" && (
+              <Text style={{ color: colors.text }}>
+                🛡️ {p.from ?? "An ally"} sent support
+                {p.origin ? ` from ${p.origin.name} (${p.origin.x}|${p.origin.y})` : ""}.
+              </Text>
+            )}
+            {p.kind === "support-losses" && p.target && (
+              <Text style={{ color: colors.text }}>
+                ⚔️ Your support in {p.target.name} ({p.target.x}|{p.target.y}) was attacked —{" "}
+                <Text style={{ color: p.attackerWon ? colors.red : colors.green, fontWeight: "700" }}>
+                  {p.attackerWon ? "the defense fell" : "the defense held"}
+                </Text>
+                .
+              </Text>
+            )}
+          </Card>
+          {p.units && Object.keys(p.units).length > 0 && (
+            <Card>
+              <Heading>Units</Heading>
+              {Object.entries(p.units).map(([t, c]) => (
+                <Row key={t}>
+                  <Text style={{ color: colors.text }}>{UNIT_EMOJI[t]} {UNIT_NAMES[t] ?? t}</Text>
+                  <Text style={{ color: colors.text }}>{c}</Text>
+                </Row>
+              ))}
+            </Card>
+          )}
+          {p.losses && Object.keys(p.losses).length > 0 && (
+            <Card>
+              <Heading>Losses</Heading>
+              {Object.entries(p.losses).map(([t, c]) => (
+                <Row key={t}>
+                  <Text style={{ color: colors.text }}>{UNIT_EMOJI[t]} {UNIT_NAMES[t] ?? t}</Text>
+                  <Text style={{ color: colors.red }}>−{c}</Text>
+                </Row>
+              ))}
+            </Card>
+          )}
+        </>
+      )}
+
+      {report.type === "CONQUEST" && p.village && (
+        <Card style={{ borderColor: colors.red }}>
+          <Text style={{ color: colors.red, fontWeight: "800" }}>Village lost</Text>
+          <Text style={{ color: colors.text, marginTop: 4 }}>
+            {p.village.name} ({p.village.x}|{p.village.y}) was captured by{" "}
+            {p.by ?? "an unknown enemy"}.
+          </Text>
+        </Card>
+      )}
+
+      {report.type === "TRADE" && (
+        <Card>
+          <Heading>📦 Delivery</Heading>
+          <Text style={{ color: colors.textDim, fontSize: 12, marginBottom: 4 }}>
+            {p.from} → {p.to}
+          </Text>
+          <Text style={{ color: colors.text }}>
+            🪵 {p.wood ?? 0} · 🧱 {p.clay ?? 0} · ⛏️ {p.iron ?? 0}
+          </Text>
+          {p.lostToCapacity && (
+            <Text style={{ color: colors.amber, marginTop: 4, fontSize: 12 }}>
+              Lost to full warehouse: 🪵 {p.lostToCapacity.wood} · 🧱 {p.lostToCapacity.clay} · ⛏️{" "}
+              {p.lostToCapacity.iron}
+            </Text>
+          )}
+        </Card>
       )}
 
       {p.barbarians && (

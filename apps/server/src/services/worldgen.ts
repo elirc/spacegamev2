@@ -61,17 +61,44 @@ export async function createVillage(
   return village;
 }
 
-const isFree = async (tx: Tx, worldId: string, x: number, y: number) =>
-  (await tx.village.findFirst({ where: { worldId, x, y }, select: { id: true } })) === null;
+/** Fetch every occupied tile in a box with ONE range query. */
+async function occupiedTiles(
+  tx: Tx,
+  worldId: string,
+  x0: number,
+  x1: number,
+  y0: number,
+  y1: number,
+) {
+  const occupied = await tx.village.findMany({
+    where: { worldId, x: { gte: x0, lte: x1 }, y: { gte: y0, lte: y1 } },
+    select: { x: true, y: true },
+  });
+  return new Set(occupied.map((v) => `${v.x},${v.y}`));
+}
 
-/** Spiral out from a candidate tile until a free one is found. */
+/**
+ * Spiral out from a candidate tile until a free one is found. The candidate
+ * box is loaded with one range query and probed in memory — the previous
+ * per-tile findFirst shape could issue hundreds of sequential round trips,
+ * inside the battle transaction when a capture rims a player.
+ */
 async function findFreeTileNear(tx: Tx, worldId: string, size: number, cx: number, cy: number) {
   const clamp = (v: number) => Math.max(0, Math.min(size - 1, v));
-  for (let radius = 0; radius < 30; radius++) {
+  const MAX_RADIUS = 30;
+  const taken = await occupiedTiles(
+    tx,
+    worldId,
+    clamp(cx - MAX_RADIUS),
+    clamp(cx + MAX_RADIUS),
+    clamp(cy - MAX_RADIUS),
+    clamp(cy + MAX_RADIUS),
+  );
+  for (let radius = 0; radius < MAX_RADIUS; radius++) {
     for (let attempt = 0; attempt < Math.max(1, radius * 8); attempt++) {
       const x = clamp(cx + Math.floor(Math.random() * (radius * 2 + 1)) - radius);
       const y = clamp(cy + Math.floor(Math.random() * (radius * 2 + 1)) - radius);
-      if (await isFree(tx, worldId, x, y)) return { x, y };
+      if (!taken.has(`${x},${y}`)) return { x, y };
     }
   }
   // GameError → clean 4xx ("world is full") instead of a 500 on a packed map
@@ -116,16 +143,17 @@ export async function seedBarbariansAround(
   const y0 = clamp(y - radius);
   const y1 = clamp(y + radius);
   const tiles = (x1 - x0 + 1) * (y1 - y0 + 1);
-  const occupied = await tx.village.count({
-    where: { worldId, x: { gte: x0, lte: x1 }, y: { gte: y0, lte: y1 } },
-  });
+  // one range query for the whole box; free-tile picks happen in memory
+  const taken = await occupiedTiles(tx, worldId, x0, x1, y0, y1);
   const target = Math.floor(tiles * BARB_DENSITY);
-  let toCreate = Math.max(0, target - occupied);
+  let toCreate = Math.max(0, target - taken.size);
   let guard = 200;
   while (toCreate > 0 && guard-- > 0) {
     const bx = x0 + Math.floor(Math.random() * (x1 - x0 + 1));
     const by = y0 + Math.floor(Math.random() * (y1 - y0 + 1));
-    if (!(await isFree(tx, worldId, bx, by))) continue;
+    const key = `${bx},${by}`;
+    if (taken.has(key)) continue;
+    taken.add(key);
     await createVillage(tx, {
       worldId,
       playerId: null,

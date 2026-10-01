@@ -72,7 +72,11 @@ Two things are *absent* from this picture by design:
 `api` and `resolver` are separate deployables **from the first commit** (D2). v1 ran one
 process with three roles and paid for it: in-memory rate limiters that multiply by instance
 count, socket emits that only reach local connections, an event scheduler guarded by an
-in-process boolean. None of those bugs are *possible* here, because the rule is mechanical:
+in-process boolean. (August 2026 moved v1's *global* HTTP limiter into Redis — on a
+dedicated fail-fast connection, after sharing BullMQ's blocking connection let a Redis
+outage hang every request including `/health` — but the command/chat limiters remain
+per-process Maps; [01 §5](01-v1-postmortem.md).) None of those bugs are *possible* here,
+because the rule is mechanical:
 
 > **R0 (honesty rule).** No module may hold cross-request state in process memory. If two
 > instances of the app would behave differently than one, the design is wrong. Cross-request
@@ -237,6 +241,13 @@ discipline, `ON CONFLICT` over upsert-in-transaction, support stacks keyed by or
 denormalized command ownership, JSON report snapshots, invalidation-signal sockets,
 single-flight token refresh. The postmortem ([01](01-v1-postmortem.md)) marks each KEEP/REDO.
 
+*"v1" in this table means the July 2026 baseline. The August 2026 hardening waves
+([01 §5](01-v1-postmortem.md)) fixed many point defects in place — batched reads, a real
+CI job, Redis-backed global rate limiting, a working deadlock retry — without changing any
+row of this table: the topology, the mirror, and the RNG are as described. Three of the
+waves' patterns were good enough to promote into this spec: §14 (retry discipline),
+§15 (savepoint isolation), §16 (the batched read path).*
+
 ## 13. Back-of-envelope scale model
 
 Target: 20k concurrent players, 200k villages, one hot world.
@@ -251,7 +262,97 @@ Target: 20k concurrent players, 200k villages, one hot world.
   ([07](07-data-model.md) §8) — this is what keeps autovacuum alive, and it is the one piece
   of operational complexity D3 costs.
 
-## 14. Common mistakes
+## 14. Transaction and retry discipline
+
+Every mutating game path runs inside one wrapper — `gameTx` — and the wrapper is where
+retry policy lives. The rules are few and each one was paid for:
+
+1. **Retry only known-transient failures, by SQLSTATE.** Deadlock (`40P01`) and
+   serialization failure (`40001`) are retried a bounded number of times with jittered
+   backoff; everything else propagates. Constraint violations are outcomes, not noise.
+2. **Unwrap the driver before classifying.** ORMs wrap raw-SQL errors: Prisma 6 surfaces a
+   failed `$queryRaw` as `P2010` with the *actual* Postgres code in `meta.code`. Every row
+   lock in this system is raw `SELECT … FOR UPDATE` (ORMs have no locking API), so a
+   matcher that reads only the top-level code **retries nothing while appearing to retry
+   everything**. v1 shipped exactly that: its deadlock retry was dead code from the day it
+   landed, and the discovery (August 2026, by adversarial review with live reproduction) is lesson 7
+   of the postmortem ([01 §5.4](01-v1-postmortem.md)). The v2 rule: classification reads
+   the native SQLSTATE, wherever the driver hides it.
+3. **The retried callback must be safe to re-run.** A retry re-executes the whole closure.
+   Anything non-deterministic inside — a `Math.random()` luck roll (F1), a `Date.now()`
+   anchor — becomes a *different value* on retry, silently. v2 makes this structural: the
+   closure calls pure rules with pre-derived inputs (seeded PRNG stream, `resolve_at` as
+   data), so re-running is bit-identical by construction (R5, R7).
+4. **Every guard gets a provoking test.** The suite manufactures a real deadlock (two
+   transactions, two rows, opposite orders) and asserts the retry counter moved. A
+   recovery path verified only by code review is folklore
+   ([16](16-testing-strategy.md)).
+5. **Lock order is law, not convention plus retry.** v1's ABBA quirk between queue-item
+   handlers and capture paths is *neutralized* by its now-working retry; v2 forbids the
+   cycle outright (K6 canon: village → player → alliance, sorted ids within a set,
+   enforced by the [09](09-api-and-command-pipeline.md) helpers). Retry is the airbag,
+   ordering is the seatbelt; wearing only the airbag is not a design.
+6. **Side effects wait for commit — and post-commit failures are not request failures.**
+   Sockets, push, and any external system are drained after commit (K5). Whatever runs
+   post-commit MUST only log on failure: the transaction is already truth, and a 500 now
+   would report a success as an error. v1 re-learned this when post-commit BullMQ
+   scheduling hiccups 500'd committed commands; under D3 the class disappears — there is
+   no post-commit scheduling step at all, because the event row commits *with* the
+   transaction.
+
+## 15. Savepoint isolation
+
+A pattern v1 converged on in hardening, promoted here to a named tool. Postgres aborts the
+**entire** transaction on any statement error (`25P02: current transaction is aborted`) —
+one failed `INSERT` in a subordinate concern rolls back a battle that must commit. The fix
+is a subtransaction: `SAVEPOINT x; … ; RELEASE SAVEPOINT x` with `ROLLBACK TO SAVEPOINT x`
+on error, which discards only the subordinate work.
+
+Use it when a transaction contains a **mandatory outcome plus a best-effort passenger**:
+
+| Passenger | Mandatory outcome it must not abort | v1 reference |
+|---|---|---|
+| Tutorial-progress rewards | The player action that triggered them | `services/tutorial.ts` (`SAVEPOINT tutorial_event`) |
+| Rim respawn placement | The battle/capture that rimmed the player | `workers/handlers.ts` (`SAVEPOINT rim_respawn`, retried 3×) |
+| Event scoring (v2: a follow-on event instead — F10) | The battle being scored | — |
+
+Rules: the passenger MUST be re-runnable or explicitly droppable (a lost tutorial reward
+is re-derivable; a lost respawn is retried, and a player left at zero villages is an alarm,
+not a shrug); the mandatory outcome MUST NOT read state the passenger wrote; and money
+paths never ride as passengers — a failed debit aborts, full stop. Savepoints are *not* a
+substitute for follow-on scheduled events: if the passenger can run later, schedule it
+(F10's fix); savepoint isolation is for work that must land in the same commit *if it
+lands at all*.
+
+## 16. The batched read path
+
+F22 named the anti-pattern (a per-village view helper looped over N villages: ~13 queries
+each, the largest steady-state DB load in v1); the August waves built the fix
+(`villageViews` + `peekVillages`: ~10 queries **total** for any N). v2 adopts the shape as
+a rule rather than a repair:
+
+- **List endpoints are O(1) in queries, not O(N).** Batch shape: one query per *relation*
+  (villages, buildings, unit stacks grouped, queues, commands, shipments), each with
+  `WHERE village_id = ANY($ids)`, assembled in memory. A per-item helper may exist, but it
+  is implemented *as* the batch called with one id — never the reverse, or the two views
+  drift ([09 §3.8](09-api-and-command-pipeline.md) owns the batched-view spec).
+- **Reads never lock** (the `peek` half of K2). Batched settlement computes anchors + rate
+  × elapsed in memory; only mutations `settle` under `FOR UPDATE`.
+- **The hot pre-request path is one query.** Auth resolves user + characters in a single
+  `include`; the socket handshake likewise. Per-request query count is a budget CI can
+  assert — [09 §3.8/§7](09-api-and-command-pipeline.md) pins the number for the
+  village-list read; extending the pins to the top five endpoints is v2 work.
+- **Indexes are part of the read path, not an ops afterthought.** Every list query in the
+  spec names its index in [07](07-data-model.md); v1's hardening had to retrofit
+  `Player.allianceId` and `TradeShipment(fromVillageId, kind, departedAt)` after the
+  queries shipped.
+- **Bounded result sets everywhere.** War-room style views cap their rows (v1: 100);
+  terminal rows age out on a retention schedule (reports 30 d, resolved commands 7 d, done
+  shipments ~1 d in v1's sweep — v2 partition-drops the high-churn spine, §13, and
+  batch-prunes the rest, [07 §9](07-data-model.md)). An unbounded
+  terminal table is a tax on every read that scans past it.
+
+## 17. Common mistakes
 
 - **Treating the queue as the truth.** The moment "is this due?" is answered by Redis
   instead of Postgres, you need reconciliation, and reconciliation grows layers forever.
@@ -263,7 +364,7 @@ Target: 20k concurrent players, 200k villages, one hot world.
   code (shared rules) but never the same *call site*.
 - **Premature microservices.** Two deployables is the right number. Not eight.
 
-## 15. Exercises
+## 18. Exercises
 
 1. Diagram v1's three recovery layers from [`../fabledocs/readme.md`](../fabledocs/readme.md) §5,
    then diagram v2's recovery story. Count the moving parts in each.
@@ -273,10 +374,21 @@ Target: 20k concurrent players, 200k villages, one hot world.
    readme §14). For each, name which v2 rule (R0, D12) forbids it.
 4. Argue against D3: what does BullMQ give that a poll loop doesn't? Write the counter-case,
    then read [08 §11](08-timing-engine.md) for the rebuttal we chose.
+5. Instrument any v1 list endpoint with a query counter (log each Prisma query for one
+   request). Compare `GET /villages` before and after the August batching
+   (`git log -p apps/server/src/routes/villages.ts`) and derive the §16 rule from the
+   numbers alone.
+6. In a scratch database, open a transaction, `INSERT` a row violating a constraint, then
+   try to `SELECT`. Observe `25P02`. Redo it with a savepoint around the insert. You now
+   know exactly what §15 buys and when Postgres takes the whole transaction hostage.
 
-## 16. Definition of done
+## 19. Definition of done
 
 - [ ] Every team member can state R1–R7 from memory and cite what breaks if each is dropped.
 - [ ] The dependency wall is expressed in lint config and CI fails on violation.
 - [ ] docker-compose + `pnpm dev` boots api + resolver + Postgres + Redis in one command.
 - [ ] The failure-mode table (§11) is reproduced as runnable chaos-test stubs, red until M3.
+- [ ] The `gameTx` retry classifier reads native SQLSTATEs (driver wrapper unwrapped) and a
+      provoked-deadlock test proves the retry fires (§14 rules 2 and 4).
+- [ ] The top five read endpoints have pinned per-request query counts in CI
+      ([09 §3.8](09-api-and-command-pipeline.md) pins the first; the rest are v2 work).

@@ -1,7 +1,10 @@
 import argon2 from "argon2";
+import { z } from "zod";
 import type { FastifyInstance } from "fastify";
 import { loginSchema, logoutSchema, refreshSchema, registerSchema } from "@warband/shared";
-import { gameTx, prisma } from "../lib/prisma";
+import { gameTx, prisma, type Tx } from "../lib/prisma";
+import { resolveActivePlayer } from "../plugins/auth";
+import { disconnectSessionSockets } from "../lib/socket";
 import {
   REFRESH_TOKEN_TTL_MS,
   signAccessToken,
@@ -11,16 +14,23 @@ import {
 import { GameError } from "../services/economy";
 import { ensureWorld, spawnPlayerVillage } from "../services/worldgen";
 import { recomputePoints } from "../services/construction";
+import { seedSprintBaselines } from "../services/events";
 import { parse, sendError } from "./helpers";
+import { recoveryConfigured, requestRecovery, resetPassword } from "../services/recovery";
 
 /** Issue an access/refresh pair, persisting the refresh token's jti. */
-const tokenPair = async (userId: string, role: string) => {
-  const row = await prisma.refreshToken.create({
-    data: { userId, expiresAt: new Date(Date.now() + REFRESH_TOKEN_TTL_MS) },
+const tokenPair = async (userId: string, role: string, tx?: Tx, sessionId?: string): Promise<{ accessToken: string; refreshToken: string }> => {
+  if (!tx) return gameTx((db) => tokenPair(userId, role, db, sessionId));
+  const expiresAt = new Date(Date.now() + REFRESH_TOKEN_TTL_MS);
+  const session = sessionId
+    ? await tx.session.update({ where: { id: sessionId }, data: { expiresAt } })
+    : await tx.session.create({ data: { userId, expiresAt } });
+  const row = await tx.refreshToken.create({
+    data: { userId, sessionId: session.id, expiresAt },
   });
   return {
-    accessToken: signAccessToken(userId, role),
-    refreshToken: signRefreshToken(userId, row.id),
+    accessToken: signAccessToken(userId, role, session.id),
+    refreshToken: signRefreshToken(userId, row.id, session.id),
   };
 };
 
@@ -29,6 +39,22 @@ const tokenPair = async (userId: string, role: string) => {
 const dummyHash = argon2.hash("dummy-password-for-constant-time");
 
 export function authRoutes(app: FastifyInstance) {
+  app.post("/auth/forgot-password", { config: { rateLimit: { max: 5, timeWindow: "1 minute" } } }, async (req, reply) => {
+    try {
+      const { email } = parse(z.object({ email: z.string().email().max(254) }), req.body);
+      if (!recoveryConfigured()) return reply.code(503).send({ code: "RECOVERY_UNAVAILABLE", message: "Account recovery is not configured on this server. Contact the server operator." });
+      await requestRecovery(email);
+      return reply.send({ ok: true, message: "If this address is eligible, a recovery code will arrive by email. Check your spam folder too." });
+    } catch (err) { return sendError(reply, err); }
+  });
+  app.post("/auth/reset-password", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async (req, reply) => {
+    try {
+      const body = parse(z.object({ code: z.string().regex(/^[a-f0-9]{64}$/), password: z.string().min(8).max(128) }), req.body);
+      const ok = await resetPassword(body.code, body.password);
+      if (!ok) return reply.code(400).send({ code: "INVALID_RECOVERY", message: "This recovery code is invalid or expired. Request a new code." });
+      return reply.send({ ok: true });
+    } catch (err) { return sendError(reply, err); }
+  });
   // Register → create account, spawn village, return JWT pair (Doc 01 §7.1)
   app.post("/auth/register", {
     config: { rateLimit: { max: 5, timeWindow: "1 minute" } },
@@ -78,6 +104,8 @@ export function authRoutes(app: FastifyInstance) {
             playerName: player.name,
           });
           await recomputePoints(village.id, tx);
+          // a sprint that is already running must include the newcomer
+          await seedSprintBaselines(tx, world.id, player.id);
           return { user, player, village };
         });
       // two simultaneous registrations can race for the same spawn tile
@@ -140,7 +168,7 @@ export function authRoutes(app: FastifyInstance) {
       if (user.bannedAt) {
         return reply.code(403).send({ code: "BANNED", message: user.banReason ?? "Account banned" });
       }
-      return reply.send(await tokenPair(user.id, user.role));
+      return reply.send({ ...(await tokenPair(user.id, user.role)), player: await resolveActivePlayer(user.id, user.lastWorldId) });
     } catch (err) {
       return sendError(reply, err);
     }
@@ -151,47 +179,52 @@ export function authRoutes(app: FastifyInstance) {
   }, async (req, reply) => {
     try {
       const body = parse(refreshSchema, req.body);
-      const payload = verifyRefreshToken(body.refreshToken);
-      const user = await prisma.user.findUnique({ where: { id: payload.sub } });
-      if (!user || user.bannedAt) {
-        return reply.code(401).send({ code: "UNAUTHORIZED", message: "Invalid refresh token" });
-      }
-      // Rotation: the jti must still exist and is deleted on use, so a token
-      // can only be redeemed once — a stolen refresh token dies as soon as
-      // either party refreshes. deleteMany's count doubles as the existence
-      // check (atomic under concurrent redemption of the same token).
-      const redeemed = await prisma.refreshToken.deleteMany({
-        where: { id: payload.jti, userId: user.id, expiresAt: { gt: new Date() } },
+      let payload;
+      try { payload = verifyRefreshToken(body.refreshToken); }
+      catch { return reply.code(401).send({ code: "UNAUTHORIZED", message: "Invalid refresh token" }); }
+      const pair = await gameTx(async (tx) => {
+        const user = await tx.user.findUnique({ where: { id: payload.sub } });
+        if (!user || user.bannedAt) return null;
+        // Consume and replace in one transaction: storage failure cannot lose
+        // the only usable credential. Stable sessions also own push devices.
+        const row = await tx.refreshToken.findUnique({ where: { id: payload.jti } });
+        if (!row || row.userId !== user.id || row.expiresAt <= new Date()) return null;
+        const redeemed = await tx.refreshToken.deleteMany({ where: { id: row.id } });
+        if (!redeemed.count) return null;
+        return tokenPair(user.id, user.role, tx, row.sessionId ?? undefined);
       });
-      if (redeemed.count === 0) {
-        return reply.code(401).send({ code: "UNAUTHORIZED", message: "Invalid refresh token" });
-      }
-      // opportunistic cleanup of this user's expired rows
-      await prisma.refreshToken.deleteMany({
-        where: { userId: user.id, expiresAt: { lt: new Date() } },
-      });
-      return reply.send(await tokenPair(user.id, user.role));
+      if (!pair) return reply.code(401).send({ code: "UNAUTHORIZED", message: "Invalid refresh token" });
+      return reply.send(pair);
     } catch (err) {
       if (err instanceof GameError) return sendError(reply, err);
-      return reply.code(401).send({ code: "UNAUTHORIZED", message: "Invalid refresh token" });
+      req.log.error({ err }, "Refresh storage unavailable");
+      return reply.code(503).send({ code: "SERVICE_UNAVAILABLE", message: "Service temporarily unavailable. Please try again." });
     }
   });
 
   // Revoke a refresh token (single session) or all of the user's sessions.
-  // Access tokens stay valid ≤15 min; this kills the long-lived credential.
+  // Session-bound access tokens and device registrations are revoked too.
   app.post("/auth/logout", async (req, reply) => {
     try {
       const body = parse(logoutSchema, req.body);
-      const payload = verifyRefreshToken(body.refreshToken);
-      if (body.everywhere) {
-        await prisma.refreshToken.deleteMany({ where: { userId: payload.sub } });
-      } else {
-        await prisma.refreshToken.deleteMany({ where: { id: payload.jti, userId: payload.sub } });
-      }
+      let payload;
+      try { payload = verifyRefreshToken(body.refreshToken); }
+      catch { return reply.code(204).send(); }
+      const sessions = await gameTx(async (tx) => {
+        const active = await tx.refreshToken.findFirst({ where: { id: payload.jti, userId: payload.sub, expiresAt: { gt: new Date() } } });
+        // An old rotated token may still close its own session (logout races
+        // refresh), but cannot revoke another device through "everywhere".
+        const where = body.everywhere && active ? { userId: payload.sub } : { userId: payload.sub, id: payload.sid ?? active?.sessionId ?? "" };
+        const sessions = await tx.session.findMany({ where, select: { id: true } });
+        await tx.session.deleteMany({ where });
+        await tx.refreshToken.deleteMany({ where: body.everywhere && active ? { userId: payload.sub } : { id: payload.jti, userId: payload.sub } });
+        await tx.user.updateMany({ where: { id: payload.sub }, data: { expoPushToken: null } });
+        return sessions;
+      });
+      for (const session of sessions) disconnectSessionSockets(session.id);
       return reply.code(204).send();
-    } catch {
-      // invalid/expired token → nothing to revoke; don't leak validity
-      return reply.code(204).send();
+    } catch (err) {
+      return sendError(reply, err);
     }
   });
 }

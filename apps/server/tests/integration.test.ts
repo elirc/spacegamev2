@@ -11,11 +11,11 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
-import { COIN_COST, UNITS } from "@warband/shared";
+import { COIN_COST, UNITS, totalPop } from "@warband/shared";
 import { gameTx, prisma } from "../src/lib/prisma";
 import { redisConnection } from "../src/lib/redis";
 import { gameQueue } from "../src/lib/queues";
-import { settleResources, spendResources } from "../src/services/economy";
+import { settleResources, spendResources, usedPopulation } from "../src/services/economy";
 import { cancelBuild, queueBuild } from "../src/services/construction";
 import { sendCommand } from "../src/services/commands";
 import { queueTrain } from "../src/services/training";
@@ -399,6 +399,53 @@ suite("military (M3 gate)", () => {
     ).rejects.toMatchObject({ code: "TARGET_PROTECTED" });
   });
 
+  it("attacking your own village is rejected (lossless self-farming exploit)", async () => {
+    const p = await makePlayer();
+    // second village for the same player on a free tile
+    let second;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        second = await prisma.village.create({
+          data: {
+            worldId,
+            playerId: p.playerId,
+            name: "Second",
+            x: Math.floor(Math.random() * 400) + 50,
+            y: Math.floor(Math.random() * 400) + 50,
+          },
+        });
+        break;
+      } catch (err) {
+        if ((err as { code?: string }).code === "P2002" && attempt < 10) continue;
+        throw err;
+      }
+    }
+    await giveUnits(p.village.id, "AXE", 10);
+    await expect(
+      gameTx((tx) =>
+        sendCommand(tx, {
+          playerId: p.playerId,
+          originVillageId: p.village.id,
+          targetVillageId: second.id,
+          kind: "ATTACK",
+          units: { AXE: 10 },
+        }),
+      ),
+    ).rejects.toMatchObject({ code: "BAD_TARGET" });
+    // internal logistics stays legal: SUPPORT between own villages
+    await expect(
+      gameTx((tx) =>
+        sendCommand(tx, {
+          playerId: p.playerId,
+          originVillageId: p.village.id,
+          targetVillageId: second.id,
+          kind: "SUPPORT",
+          units: { AXE: 10 },
+        }),
+      ),
+    ).resolves.toBeTruthy();
+  });
+
   it("TROOP-DUPE RACE: concurrent sends cannot march the same garrison twice", async () => {
     const p = await makePlayer();
     const barb = await prisma.village.findFirstOrThrow({ where: { worldId, playerId: null } });
@@ -429,6 +476,82 @@ suite("military (M3 gate)", () => {
     });
     expect(marching._sum.count ?? 0).toBe(100); // exactly what existed — no dupes
   });
+
+  it("mid-flight self-capture: an attack landing on a village you now own bounces home without a battle", async () => {
+    const attacker = await makePlayer();
+    const defender = await makePlayer();
+    const supporter = await makePlayer();
+    await prisma.player.updateMany({
+      where: { id: { in: [attacker.playerId, defender.playerId] } },
+      data: { protectionUntil: new Date(Date.now() - 1000) },
+    });
+    await giveUnits(attacker.village.id, "AXE", 300);
+    await giveUnits(defender.village.id, "SPEAR", 40);
+    // foreign support rushed into the target — a real battle would kill it
+    await prisma.villageUnit.create({
+      data: {
+        villageId: defender.village.id,
+        unitType: "SWORD",
+        count: 25,
+        supportFromVillageId: supporter.village.id,
+      },
+    });
+
+    const sent = await gameTx((tx) =>
+      sendCommand(tx, {
+        playerId: attacker.playerId,
+        originVillageId: attacker.village.id,
+        targetVillageId: defender.village.id,
+        kind: "ATTACK",
+        units: { AXE: 300 },
+      }),
+    );
+    // simulate a wave-1 capture landing first: the village flips mid-flight
+    await prisma.village.update({
+      where: { id: defender.village.id },
+      data: { playerId: attacker.playerId },
+    });
+    await forceArrive(sent.command.id);
+
+    const cmd = await prisma.command.findUniqueOrThrow({ where: { id: sent.command.id } });
+    expect(cmd.status).toBe("RESOLVED");
+
+    // the full army turns around: no losses, no loot
+    const ret = await prisma.command.findFirst({
+      where: { targetVillageId: attacker.village.id, kind: "RETURN", status: "MARCHING" },
+      include: { units: true },
+    });
+    expect(ret).toBeTruthy();
+    expect(ret!.originVillageId).toBe(defender.village.id);
+    expect(ret!.units).toHaveLength(1);
+    expect(ret!.units[0]).toMatchObject({ unitType: "AXE", count: 300 });
+    expect(ret!.lootWood + ret!.lootClay + ret!.lootIron).toBe(0);
+
+    // the attacker is told why the army came back
+    const report = await prisma.report.findFirst({
+      where: { playerId: attacker.playerId, type: "SYSTEM" },
+      orderBy: { createdAt: "desc" },
+    });
+    expect(report).toBeTruthy();
+    expect((report!.payload as { kind?: string }).kind).toBe("attack-bounced");
+    // no battle happened — neither side got a BATTLE report
+    expect(
+      await prisma.report.count({ where: { playerId: attacker.playerId, type: "BATTLE" } }),
+    ).toBe(0);
+    expect(
+      await prisma.report.count({ where: { playerId: defender.playerId, type: "BATTLE" } }),
+    ).toBe(0);
+
+    // garrison and stationed foreign support are untouched
+    const spears = await prisma.villageUnit.findFirst({
+      where: { villageId: defender.village.id, unitType: "SPEAR", supportFromVillageId: null },
+    });
+    expect(spears?.count).toBe(40);
+    const support = await prisma.villageUnit.findFirst({
+      where: { villageId: defender.village.id, supportFromVillageId: supporter.village.id },
+    });
+    expect(support?.count).toBe(25);
+  }, 90_000);
 
   it("training respects barracks requirement and farm cap", async () => {
     const p = await makePlayer();
@@ -580,6 +703,94 @@ suite("conquest (M5 gate — Doc 03 §5 rows needing real state)", () => {
     expect(ret!.units.find((u) => u.unitType === "AXE")?.count).toBeGreaterThan(0);
   });
 
+  it("capture detaches the old owner's outbound support (no unit theft) and re-sums their points", async () => {
+    const conqueror = await makeNobleLord();
+    await prisma.player.update({ where: { id: conqueror.playerId }, data: { coinsMinted: 5 } });
+    await giveUnits(conqueror.village.id, "NOBLE", 1);
+    await giveUnits(conqueror.village.id, "AXE", 2000);
+
+    const victim = await makePlayer();
+    const ally = await makePlayer();
+    await prisma.player.update({
+      where: { id: victim.playerId },
+      data: { protectionUntil: new Date(Date.now() - 1000) },
+    });
+    // second village so the capture doesn't trigger rimming; distinct points
+    // so the loser-recompute is observable
+    let second;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        second = await prisma.village.create({
+          data: {
+            worldId,
+            playerId: victim.playerId,
+            name: "Second",
+            points: 40,
+            x: Math.floor(Math.random() * 400) + 50,
+            y: Math.floor(Math.random() * 400) + 50,
+          },
+        });
+        break;
+      } catch (err) {
+        if ((err as { code?: string }).code === "P2002" && attempt < 10) continue;
+        throw err;
+      }
+    }
+    // victim support stationed in the ally's village + one still in flight
+    await prisma.villageUnit.create({
+      data: {
+        villageId: ally.village.id,
+        unitType: "SPEAR",
+        count: 50,
+        supportFromVillageId: victim.village.id,
+      },
+    });
+    await giveUnits(victim.village.id, "SPEAR", 30);
+    const inFlight = await gameTx((tx) =>
+      sendCommand(tx, {
+        playerId: victim.playerId,
+        originVillageId: victim.village.id,
+        targetVillageId: ally.village.id,
+        kind: "SUPPORT",
+        units: { SPEAR: 30 },
+      }),
+    );
+
+    await prisma.village.update({
+      where: { id: victim.village.id },
+      data: { loyalty: 10, loyaltyUpdatedAt: new Date() },
+    });
+    await prisma.villageUnit.deleteMany({
+      where: { villageId: victim.village.id, supportFromVillageId: null },
+    });
+    const sent = await gameTx((tx) =>
+      sendCommand(tx, {
+        playerId: conqueror.playerId,
+        originVillageId: conqueror.village.id,
+        targetVillageId: victim.village.id,
+        kind: "ATTACK",
+        units: { AXE: 1000, NOBLE: 1 },
+      }),
+    );
+    await forceArrive(sent.command.id);
+
+    const flipped = await prisma.village.findUniqueOrThrow({ where: { id: victim.village.id } });
+    expect(flipped.playerId).toBe(conqueror.playerId);
+    // stationed support died with the regime change — the conqueror must not
+    // inherit recallable stacks in other players' villages
+    expect(
+      await prisma.villageUnit.count({ where: { supportFromVillageId: victim.village.id } }),
+    ).toBe(0);
+    // the in-flight support was cancelled, not delivered under new ownership
+    const cancelled = await prisma.command.findUniqueOrThrow({
+      where: { id: inFlight.command.id },
+    });
+    expect(cancelled.status).toBe("CANCELLED");
+    // the loser's total no longer contains the lost village
+    const loser = await prisma.player.findUniqueOrThrow({ where: { id: victim.playerId } });
+    expect(loser.points).toBe(second.points);
+  }, 90_000);
+
   it("row 7: account deletion turns villages barbarian", async () => {
     const p = await makePlayer();
     const res = await app.inject({ method: "DELETE", url: "/account", headers: p.auth });
@@ -713,4 +924,72 @@ suite("alliances (Doc 02)", () => {
     });
     expect(gone).toBeNull();
   });
+});
+
+suite("village views (population accounting parity)", () => {
+  it("list and single views agree on popUsed/capacity/popCap and match usedPopulation; foreign support is not billed to the host", async () => {
+    const p = await makePlayer();
+    const ally = await makePlayer();
+    const home = p.village.id;
+    await setResources(home, 9000, 9000, 9000);
+    await setBuilding(home, "BARRACKS", 1);
+
+    // deterministic garrison: wipe anything attached to the home village first
+    await prisma.villageUnit.deleteMany({
+      where: { OR: [{ villageId: home }, { supportFromVillageId: home }] },
+    });
+    await giveUnits(home, "AXE", 50);
+    // own support stationed in the ally's village — billed to home
+    await prisma.villageUnit.create({
+      data: { villageId: ally.village.id, unitType: "SPEAR", count: 40, supportFromVillageId: home },
+    });
+    // the ally's support stationed HERE — must NOT be billed to the host
+    await prisma.villageUnit.create({
+      data: { villageId: home, unitType: "SPEAR", count: 30, supportFromVillageId: ally.village.id },
+    });
+    // a marching command (20 of the 50 axes) + a queued train item
+    const barb = await prisma.village.findFirstOrThrow({ where: { worldId, playerId: null } });
+    await gameTx((tx) =>
+      sendCommand(tx, {
+        playerId: p.playerId,
+        originVillageId: home,
+        targetVillageId: barb.id,
+        kind: "ATTACK",
+        units: { AXE: 20 },
+      }),
+    );
+    await gameTx((tx) => queueTrain(home, "SPEAR", 5, tx));
+
+    const list = await app.inject({ method: "GET", url: "/villages", headers: p.auth });
+    expect(list.statusCode).toBe(200);
+    const fromList = (list.json().villages as Array<{
+      id: string; popUsed: number; capacity: number; popCap: number;
+    }>).find((v) => v.id === home);
+    expect(fromList).toBeTruthy();
+
+    const single = await app.inject({ method: "GET", url: `/villages/${home}`, headers: p.auth });
+    expect(single.statusCode).toBe(200);
+    const fromSingle = single.json() as { popUsed: number; capacity: number; popCap: number };
+
+    // both endpoints must tell the same story
+    expect(fromList!.popUsed).toBe(fromSingle.popUsed);
+    expect(fromList!.capacity).toBe(fromSingle.capacity);
+    expect(fromList!.popCap).toBe(fromSingle.popCap);
+
+    // ...and the view math must match the service the farm cap enforces with
+    const used = await usedPopulation(home, prisma);
+    expect(fromSingle.popUsed).toBe(used);
+    // 30 AXE home + 20 AXE marching + 40 SPEAR supporting elsewhere + 5 SPEAR
+    // in training; the ally's 30 hosted SPEAR are excluded
+    expect(used).toBe(totalPop({ AXE: 50, SPEAR: 45 }));
+
+    // someone else's village view is forbidden
+    const forbidden = await app.inject({
+      method: "GET",
+      url: `/villages/${ally.village.id}`,
+      headers: p.auth,
+    });
+    expect(forbidden.statusCode).toBe(403);
+    expect(forbidden.json().code).toBe("FORBIDDEN");
+  }, 90_000);
 });

@@ -7,6 +7,9 @@
     "dev": "expo start",
     "android": "expo start --android",
     "ios": "expo start --ios",
+    "build": "expo export --platform android --platform web --output-dir dist",
+    "build:ios": "expo export --platform ios --output-dir dist-ios",
+    "test:e2e": "playwright test --config e2e/playwright.config.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },
@@ -26,11 +29,13 @@
     "react-native": "0.79.2",
     "react-native-safe-area-context": "5.4.0",
     "react-native-screens": "~4.10.0",
+    "react-native-web": "~0.20.0",
     "socket.io-client": "^4.8.1",
     "zustand": "^5.0.2"
   },
   "devDependencies": {
     "@babel/core": "^7.26.0",
+    "@playwright/test": "^1.55.0",
     "@types/react": "~19.0.10",
     "typescript": "~5.8.3",
     "vitest": "^2.1.8"

@@ -34,9 +34,14 @@ normative: a red gate blocks the phase, and nobody merges around it.
 v1's tooling was minimal and mostly honest — pnpm workspaces, a four-task `turbo.json`, tsx
 everywhere — but it had no lint wall (purity of `packages/shared` was enforced by nothing),
 its server `build` script was secretly `tsc --noEmit` (a typecheck wearing a build's name),
-env parsing was hand-rolled string plucking, and CI did not exist. This document is the v2
-replacement, and it is Milestone M1's first deliverable: an empty-but-enforced skeleton in
-which every later document's code lands.
+env parsing was hand-rolled string plucking, and CI did not exist until the August 2026
+waves. Those waves retrofitted a lint toolchain and a real CI
+(`.github/workflows/ci.yml`: one job, every push to `main` and every PR, tests against genuine Postgres 16
+and Redis 7 service containers — so v1's suite can no longer pass vacuously in CI, closing
+F24's worst face). That single job is the floor v2 starts from, not the spec: it has no
+dependency wall, no golden gate, no resolver gates, no nightly/weekly suites. This document
+is the v2 replacement, and it is Milestone M1's first deliverable: an empty-but-enforced
+skeleton in which every later document's code lands.
 
 ## 3. The spec
 
@@ -287,7 +292,7 @@ volumes:
 ```
 
 `pnpm services && pnpm db:migrate && pnpm dev` MUST take a new machine from clone to a
-running api + resolver + Postgres + Redis (03 §16's checkbox). `--wait` blocks on the
+running api + resolver + Postgres + Redis (03 §19's checkbox). `--wait` blocks on the
 healthchecks, so `db:migrate` never races the database's boot. No local Postgres/Redis
 installs are supported or documented; the compose file is the environment.
 
@@ -295,8 +300,10 @@ installs are supported or documented; the compose file is the environment.
 
 Each app owns one `env.ts`, parsed with Zod at module load — the first import that touches
 config crashes the boot with a complete list of what is missing, not the first `undefined`
-three requests in. This keeps v1's two good instincts (fail-fast, prod refuses dev secrets)
-and fixes its hand-rolled parsing.
+three requests in. This keeps v1's two good instincts (fail-fast, prod refuses dev secrets —
+and, since August 2026, numeric vars like `PORT`/`WORLD_SPEED`/`WORLD_SIZE` dying on NaN at
+boot instead of leaking `NaN` into arithmetic) and replaces its hand-rolled parsing wholesale:
+`z.coerce.number()` gives every numeric var the NaN check for free.
 
 ```ts
 // apps/api/src/env.ts

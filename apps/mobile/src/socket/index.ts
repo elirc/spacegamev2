@@ -5,6 +5,7 @@ import { useSession } from "../stores/session";
 import { useGame } from "../stores/game";
 
 let socket: Socket | null = null;
+let reconnectRefetchTimer: ReturnType<typeof setTimeout> | null = null;
 
 /**
  * Socket events → query invalidation (Doc 01 §7.2). The client sends nothing
@@ -19,11 +20,11 @@ export function connectSocket(qc: QueryClient) {
   // token refresh on a live socket: keep the connection, just ensure the next
   // reconnect handshake uses the fresh token
   if (socket) {
-    socket.auth = { token: accessToken };
+    socket.auth = { token: accessToken, worldId: useSession.getState().worldId };
     return socket;
   }
 
-  socket = io(API_URL, { auth: { token: accessToken }, transports: ["websocket"] });
+  socket = io(API_URL, { auth: { token: accessToken, worldId: useSession.getState().worldId }, transports: ["websocket"] });
 
   const invalidateGame = () => {
     void qc.invalidateQueries({ queryKey: ["village"] });
@@ -40,7 +41,9 @@ export function connectSocket(qc: QueryClient) {
     }
     // reconnect: events may have been missed while offline. Refetch a narrow
     // set, jittered 0-2s so a mass reconnect doesn't stampede the server.
-    setTimeout(() => {
+    if (reconnectRefetchTimer) clearTimeout(reconnectRefetchTimer);
+    reconnectRefetchTimer = setTimeout(() => {
+      reconnectRefetchTimer = null;
       const { activeVillageId } = useGame.getState();
       if (activeVillageId) {
         void qc.invalidateQueries({ queryKey: ["village", activeVillageId] });
@@ -55,6 +58,7 @@ export function connectSocket(qc: QueryClient) {
       );
       void qc.invalidateQueries({ queryKey: ["reports"] });
       void qc.invalidateQueries({ queryKey: ["war-room"] });
+      for (const key of ["me", "market", "market-offers", "events", "alliance-applications", "invites", "world-chat", "alliance-messages"]) void qc.invalidateQueries({ queryKey: [key] });
     }, Math.random() * 2000);
   });
 
@@ -71,14 +75,23 @@ export function connectSocket(qc: QueryClient) {
       if (!ok || !socket) return;
       const { accessToken: fresh } = useSession.getState();
       if (!fresh) return;
-      socket.auth = { token: fresh };
+      socket.auth = { token: fresh, worldId: useSession.getState().worldId };
       socket.connect();
     });
   });
 
-  socket.on("build:completed", invalidateGame);
+  socket.on("build:completed", () => {
+    invalidateGame();
+    for (const key of ["me", "events", "rankings"]) void qc.invalidateQueries({ queryKey: [key] });
+  });
   socket.on("train:completed", invalidateGame);
-  socket.on("resources:sync", invalidateGame);
+  socket.on("resources:sync", () => { invalidateGame(); void qc.invalidateQueries({ queryKey: ["market"] }); });
+  socket.on("market:changed", () => {
+    void qc.invalidateQueries({ queryKey: ["market"] });
+    void qc.invalidateQueries({ queryKey: ["market-offers"] });
+  });
+  socket.on("event:changed", () => void qc.invalidateQueries({ queryKey: ["events"] }));
+  socket.on("alliance:application", () => void qc.invalidateQueries({ queryKey: ["alliance-applications"] }));
   socket.on("command:incoming", () => {
     invalidateGame();
     void qc.invalidateQueries({ queryKey: ["war-room"] });
@@ -87,7 +100,9 @@ export function connectSocket(qc: QueryClient) {
     invalidateGame();
     void qc.invalidateQueries({ queryKey: ["reports"] });
   });
-  socket.on("report:new", () => void qc.invalidateQueries({ queryKey: ["reports"] }));
+  socket.on("report:new", () => {
+    for (const key of ["reports", "events", "market"]) void qc.invalidateQueries({ queryKey: [key] });
+  });
   socket.on("village:attacked", invalidateGame);
   socket.on("village:lost", () => {
     invalidateGame();
@@ -108,6 +123,20 @@ export function connectSocket(qc: QueryClient) {
   });
   socket.on("alliance:village-lost", () => void qc.invalidateQueries({ queryKey: ["alliance"] }));
   socket.on("alliance:village-captured", () => void qc.invalidateQueries({ queryKey: ["alliance"] }));
+  // sent to the kicked player's own room before they leave the alliance room —
+  // refresh everything alliance-scoped so the UI flips to the directory view
+  socket.on("alliance:kicked", () => {
+    void qc.invalidateQueries({ queryKey: ["me"] });
+    void qc.invalidateQueries({ queryKey: ["alliance"] });
+    void qc.invalidateQueries({ queryKey: ["alliance-messages"] });
+    void qc.invalidateQueries({ queryKey: ["war-room"] });
+    void qc.invalidateQueries({ queryKey: ["invites"] });
+  });
+  // role gates the members-tab actions, so refresh identity alongside roster
+  socket.on("alliance:role-changed", () => {
+    void qc.invalidateQueries({ queryKey: ["alliance"] });
+    void qc.invalidateQueries({ queryKey: ["me"] });
+  });
 
   return socket;
 }
@@ -119,12 +148,18 @@ export function connectSocket(qc: QueryClient) {
 export function reconnectSocket() {
   if (!socket) return;
   const { accessToken } = useSession.getState();
-  if (accessToken) socket.auth = { token: accessToken };
+  if (accessToken) socket.auth = { token: accessToken, worldId: useSession.getState().worldId };
   socket.disconnect();
   socket.connect();
 }
 
 export function disconnectSocket() {
+  // don't let the jittered reconnect refetch outlive its socket (it would fire
+  // invalidations against a cleared cache after logout/account switch)
+  if (reconnectRefetchTimer) {
+    clearTimeout(reconnectRefetchTimer);
+    reconnectRefetchTimer = null;
+  }
   socket?.disconnect();
   socket = null;
 }

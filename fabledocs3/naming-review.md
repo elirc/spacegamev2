@@ -183,6 +183,7 @@ strike** craft, or *heavy/light* hulls. "Scouts count as cavalry" →
 | Offer / ask | Financial-neutral, keep | Keep — or *manifest* for flavor overload (don't) |
 | Escrow | Internally precise; player-facing copy says "goods are escrowed", a bit legal | **"Cargo held in the Trade Hub"** — same everywhere |
 | 3:1 anti-pushing ratio | Internal term "pushing" is genre jargon | Space slang candidate: **"tribute running"** — flavor for the ban reason string someday |
+| `PUSHING_CAP` / `BAD_TARGET` (new, Aug 2026) | These error codes are now *player-facing* copy — the anti-pushing cap and self-attack ban ship real error strings | The "tribute running" flavor slot above now has a concrete home: the `PUSHING_CAP` message is the most jargon-exposed string in the game ("daily net-transfer limit") and should be first in line for any re-theme copy pass |
 
 ---
 
@@ -245,8 +246,19 @@ strike** craft, or *heavy/light* hulls. "Scouts count as cavalry" →
 - Event enum values (`LOOT_RACE` etc.) are stored in DB rows — a re-theme
   needs a data migration or a display-name mapping layer. Cheapest path:
   **keep enums, add display names in `EVENT_LABELS`** (that mapping already
-  exists — the re-skin can be config-only).
+  exists — the re-skin can be config-only). *Confirmed against the schema:*
+  `Event.type` is a plain `String` column, not a Postgres enum, so new event
+  types and display names are additive — no migration needed.
 - `SPEC-GAP` / `HOLE` comment taxonomy — excellent, keep forever.
+
+*Staleness check (2026-08-13):* reviewed against the August fix waves.
+Everything above still holds — the waves changed behavior, not names. Two
+additions worth knowing: the new socket events `alliance:kicked` and
+`alliance:role-changed` follow the existing `noun:verb` convention (good,
+keep it for future events), and the new SYSTEM report kind
+`attack-bounced` joins the kebab-case report-kind family. The proposed
+event types in `live-ops-calendar.md` should get their space-skin names
+from §9's pattern when/if the re-theme lands.
 
 ---
 

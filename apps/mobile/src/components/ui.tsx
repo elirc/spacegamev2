@@ -31,7 +31,7 @@ export function Card({ children, style }: PropsWithChildren<{ style?: StyleProp<
 
 export function Heading({ children }: PropsWithChildren) {
   return (
-    <Text style={{ color: colors.text, fontSize: 16, fontWeight: "700", marginBottom: spacing.sm }}>
+    <Text accessibilityRole="header" style={{ color: colors.text, fontSize: 16, fontWeight: "700", marginBottom: spacing.sm }}>
       {children}
     </Text>
   );
@@ -44,6 +44,8 @@ export function Button({
   danger,
   loading,
   subtitle,
+  accessibilityLabel,
+  testID,
 }: {
   title: string;
   onPress: () => void;
@@ -51,9 +53,16 @@ export function Button({
   danger?: boolean;
   loading?: boolean;
   subtitle?: string;
+  accessibilityLabel?: string;
+  testID?: string;
 }) {
   return (
     <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel ?? title}
+      testID={testID}
+      accessibilityHint={subtitle}
+      accessibilityState={{ disabled: !!disabled || !!loading, busy: !!loading }}
       onPress={onPress}
       disabled={disabled || loading}
       style={({ pressed }) => ({
@@ -63,6 +72,8 @@ export function Button({
         paddingVertical: 10,
         paddingHorizontal: spacing.lg,
         alignItems: "center",
+        justifyContent: "center",
+        minHeight: 44,
       })}
     >
       {loading ? (
@@ -120,4 +131,20 @@ export function Row({ children, style }: PropsWithChildren<{ style?: StyleProp<V
       {children}
     </View>
   );
+}
+
+export function ErrorNotice({ error, onRetry }: { error?: unknown; onRetry?: () => void }) {
+  if (!error) return null;
+  return <View style={{ padding: spacing.sm, gap: spacing.sm }}>
+    <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={{ color: colors.red }}>{error instanceof Error ? error.message : String(error)}</Text>
+    {onRetry && <Button title="Try again" onPress={onRetry} />}
+  </View>;
+}
+
+export function QueryState({ query, label = "Loading…" }: { query: { error: unknown; isPending: boolean; refetch: () => unknown }; label?: string }) {
+  if (query.error) return <ErrorNotice error={query.error} onRetry={() => void query.refetch()} />;
+  return <View style={{ padding: spacing.xl, alignItems: "center", gap: spacing.md }}>
+    <ActivityIndicator color={colors.blue} accessibilityLabel={label} />
+    <Text style={{ color: colors.textDim }}>{label}</Text>
+  </View>;
 }

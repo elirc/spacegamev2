@@ -1,6 +1,7 @@
 # Warband v2 — Rebuild Design Pack & Engineering Curriculum
 
-**Status:** Normative spec. **Date:** July 2026.
+**Status:** Normative spec. **Date:** July 2026, revised August 2026 (v1 hardening waves —
+see [01 §5](01-v1-postmortem.md)).
 **Audience:** the engineer(s) rebuilding Warband from scratch — written so a junior software engineer can follow it as a structured learning program while producing a production system.
 
 ---
@@ -13,6 +14,13 @@ a first draft: the scheduler is an alarm-clock bolted to a job queue with three 
 recovery tape over it, the combat RNG is predictable, there is zero forensic logging, several
 components silently assume they are the only process in the world, and the game rules are
 smeared across `packages/shared` and the server's service layer.
+
+Since that July snapshot, three hardening waves (August 2026, ~60 fixes, adversarially
+reviewed) closed many point defects in place — batched reads, real CI, a working deadlock
+retry, several game-rule holes — without touching the topology. [01 §5](01-v1-postmortem.md)
+itemizes the deltas; [02](02-product-spec.md) folds the rule changes in as spec. The
+critique above still describes the *architecture*, which is exactly why the waves sharpen
+rather than weaken the case for v2: sixty fixes hardened every layer except the shape.
 
 This pack is the spec for **v2: the same game, rebuilt on a sounder spine.** It is not a
 refactor guide — v2 is a fresh repository that reuses v1's *lessons* (and, where they earned
@@ -86,9 +94,9 @@ These are locked. Each is argued in full in the document cited.
 | # | Document | One line | Curriculum module |
 |---|---|---|---|
 | 00 | this file | Orientation, decisions, conventions | — |
-| 01 | [01-v1-postmortem.md](01-v1-postmortem.md) | What v1 got right, what it got wrong, and the lesson each item teaches | M0 |
+| 01 | [01-v1-postmortem.md](01-v1-postmortem.md) | What v1 got right, what it got wrong, the lesson each item teaches — and the Aug 2026 hardening addendum (§5) | M0 |
 | 02 | [02-product-spec.md](02-product-spec.md) | The game itself: mechanics, scope, scheduled sends, monetization | M0 |
-| 03 | [03-architecture-overview.md](03-architecture-overview.md) | Target system shape, data flows, and the timing rules R1–R7 | M0 |
+| 03 | [03-architecture-overview.md](03-architecture-overview.md) | Target system shape, data flows, timing rules R1–R7, and the tx/retry, savepoint, and batched-read disciplines (§14–§16) | M0 |
 | 04 | [04-monorepo-and-tooling.md](04-monorepo-and-tooling.md) | Workspace, TS config, lint walls, CI skeleton | M1 |
 | 05 | [05-rules-engine.md](05-rules-engine.md) | The pure rules package: every formula, seeded RNG, replay | M1 |
 | 06 | [06-protocol-and-contracts.md](06-protocol-and-contracts.md) | Zod contracts, REST + socket surface, errors, idempotency, versioning | M1 |

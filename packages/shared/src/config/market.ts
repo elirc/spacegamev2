@@ -23,10 +23,11 @@ export const MAX_TRADE_RATIO = 3;
 export const MAX_OPEN_OFFERS_PER_VILLAGE = 10;
 
 /**
- * Anti-pushing: max resources one player may DIRECT-send to another player
- * per rolling 24h (all resource types summed, both players' villages pooled).
- * Market offers are exempt — the 3:1 ratio already compensates them — and so
- * are transfers between your own villages.
+ * Anti-pushing: max NET resources one player may move to another player per
+ * rolling 24h, per direction (all resource types summed, both players'
+ * villages pooled). Direct sends count in full; accepted market offers count
+ * their net imbalance (offer − ask), so balanced trades cost nothing.
+ * Transfers between your own villages are exempt.
  */
 export const DIRECT_SEND_DAILY_CAP = 100_000;
 

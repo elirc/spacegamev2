@@ -103,6 +103,12 @@ export async function sendCommand(
   if (!target || target.worldId !== origin.worldId) {
     throw new GameError("BAD_TARGET", "Target village not found");
   }
+  // Attacking your own village would be a lossless, merchant-free resource
+  // transfer (empty the garrison, raid with high-carry cavalry) — a full
+  // bypass of market capacity and the anti-pushing send cap.
+  if (kind === "ATTACK" && target.playerId === playerId) {
+    throw new GameError("BAD_TARGET", "You cannot attack your own village");
+  }
 
   // Nobles cannot be sent as support (Doc 03 §5); scouts-only rule for SCOUT
   if (kind !== "ATTACK" && (units.NOBLE ?? 0) > 0) {

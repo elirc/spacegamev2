@@ -22,6 +22,7 @@ export interface CommandRow {
   id: string;
   kind: string;
   arrivesAt: string;
+  departedAt?: string;
   units?: Array<{ unitType: string; count: number }>;
   targetVillage?: { id: string; name: string; x: number; y: number };
   originVillage?: {
@@ -58,6 +59,7 @@ export interface VillageView {
   commandsOut: CommandRow[];
   commandsIn: CommandRow[];
   returning: CommandRow[];
+  supportSent: Array<{ village: { id: string; name: string; x: number; y: number }; originVillageId: string; units: Array<{ unitType: string; count: number }> }>;
 }
 
 export interface BuildOption {

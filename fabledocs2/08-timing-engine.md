@@ -103,6 +103,12 @@ Column semantics that carry weight:
 Adding a kind = adding a row to this table in this doc, a handler in the resolver, and a
 golden scenario in [16](16-testing-strategy.md). All three or the PR is incomplete.
 
+`world.event_start` carries a v1 lesson (2026-08): the phase flip and the per-player
+baseline snapshot MUST commit in one transaction, and registering or joining a world
+*during* an active `POINTS_SPRINT` must create the newcomer's baseline row inside the
+registration transaction (v1's `seedSprintBaselines`) — otherwise their standing computes
+against a zero baseline and a day-one account "leads" the sprint with their entire score.
+
 ### 3.3 Quantization (R2)
 
 ```
@@ -328,6 +334,51 @@ Everything BullMQ adds (retries, backoff) the resolver needs *transactionally*, 
 queue outside the database cannot give. BullMQ remains a fine tool here for genuinely
 queue-shaped work: push batching, e-mail, receipt validation — none of which change game
 state.
+
+**The v1 postscript (2026-08): what keeping the mirror alive cost, itemized.** Three fix
+waves hardened v1's Redis-mirrored engine shortly before this rebuild. The list is the
+strongest evidence for D3, so it is recorded here — each entry is a real incident class,
+verified in `apps/server` (several by adversarial test agents, one by live reproduction):
+
+- *Reconcile needed per-item error isolation.* `resolveOverdue` walks due rows
+  oldest-first, so ONE permanently-failing item (a battle whose rim respawn throws
+  `WORLD_FULL` on a packed map) was first on *every* sweep and aborted it — permanently
+  killing the safety net for everything queued behind it, including at boot. Each item now
+  resolves inside its own try/catch, and failures do not count as progress (otherwise the
+  boot drain loop spins its full 20-pass budget re-attempting the same poisoned rows). In
+  v2, isolation is not a patch but the shape: one transaction per event (§3.7), a poisoned
+  event stays `claimed`, §3.9 reclaims it, and nothing behind it waits.
+- *Boot re-scheduling needed `addBulk`.* Re-adding tens of thousands of Redis jobs one
+  `queue.add` at a time serialized a big world's restart for minutes; v1 now
+  bulk-schedules in chunks of 500. v2 re-schedules nothing at boot — the claim loop simply
+  resumes (§3.12) — and boot survives a reconcile failure by design, because there is no
+  reconcile.
+- *The deadlock retry was dead code.* Prisma 6 wraps raw-SQL failures as `P2010` with the
+  Postgres SQLSTATE nested in `meta.code`; v1's `gameTx` checked only the top-level code —
+  and since every row lock in the codebase is a raw `SELECT … FOR UPDATE`, deadlock
+  victims (`40P01`) were precisely the errors that never retried. Found by forcing a live
+  deadlock through the real client. The rule ([09 §3.3](09-api-and-command-pipeline.md)):
+  the retryability predicate MUST unwrap wrapped driver errors, and the regression test
+  MUST provoke a real deadlock, not a mocked error object.
+- *The Worker needed an `"error"` listener.* BullMQ Workers emit `error` for run-loop and
+  Redis-level problems (lock renewal on a dropped connection); an EventEmitter `error`
+  with no listener throws — so a transient Redis blip killed v1's combined API+worker
+  process. Every long-lived emitter in the v2 resolver gets a listener, or the chaos suite
+  finds the gap.
+- *Shutdown needed to be graceful.* v1 now drains on SIGTERM/SIGINT — `worker.close()`
+  (waits for active jobs), `app.close()`, queue close, `prisma.$disconnect()`, hard exit
+  after a 10 s cap. Without it, every deploy hard-killed in-flight responses and abandoned
+  jobs mid-transaction into the stalled set (~30 s limbo; two unlucky consecutive deploys
+  moved a job to failed). The v2 resolver gets the same discipline: stop claiming, finish
+  the in-flight event, release leases, exit.
+- *Rim respawn needed a retry.* The respawn runs inside a `SAVEPOINT` so its failure
+  cannot roll back the battle — correct — but a single transient error then permanently
+  stranded a rimmed player at zero villages; v1 retries 3×. The v2 shape makes the retry
+  free: respawn is a *follow-on event*, and retry-on-failure is inherited from the engine
+  instead of hand-rolled inside a battle handler.
+
+None of these are BullMQ bugs. They are the operational surface that a second copy of the
+schedule makes you own; the spine has none of it to operate.
 
 **Why polling and not LISTEN/NOTIFY?** A 50 ms poll on a partial index that is almost
 always tiny costs ~20 trivial queries/sec/shard. NOTIFY saves those queries but adds a

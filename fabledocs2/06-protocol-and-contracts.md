@@ -38,6 +38,17 @@ idempotent, so a client retry after a timeout could double-send an army. The rou
 §3.5 is v1's real surface, kept where it earned it, upgraded where the audits
 ([01-v1-postmortem.md](01-v1-postmortem.md), `../fabledocs/anticheat.md`) demanded it.
 
+> **v1 status (2026-08).** Three fix waves moved live v1 closer to this spec before the
+> rebuild: self-attack is now rejected at send time (`BAD_TARGET` — it had been a lossless,
+> merchant-free self-loot transfer that bypassed the anti-pushing cap), accepted market
+> offers now count their **net imbalance** against the same 24 h direct-send cap
+> (`PUSHING_CAP`), and case-insensitive name/tag uniqueness is now backstopped by DB
+> functional unique indexes ([07 §6.2, §6.5](07-data-model.md)) — the app-level
+> `mode: "insensitive"` pre-checks remain, but as UX only; the index is the real gate. The
+> reason vocabulary this document formalizes (`BAD_TARGET`, `QUEUE_FULL`, `PUSH_LIMIT` —
+> live v1: `PUSHING_CAP` — `NO_MERCHANTS`, …) is therefore already exercised in
+> production, not aspirational.
+
 Per the dependency wall (03 §5): `protocol` imports only `rules`; everything else imports
 `protocol`. A type that both client and server need and that crosses the wire lives here or
 it does not exist.
@@ -136,6 +147,11 @@ game state. Registration and password change mutate durable state → keyed. The
 retry-after-timeout case is handled by the rotation grace window
 ([09-api-and-command-pipeline.md](09-api-and-command-pipeline.md)), not by a key.
 
+Logout carries one non-negotiable property, kept from live v1 (which answers **204** in
+both cases): the response MUST NOT distinguish a valid refresh token from an invalid or
+already-revoked one — "nothing to revoke" and "revoked" are the same answer, so the
+endpoint cannot be used as a token-validity oracle.
+
 **Worlds & account**
 
 | Method+Path | Request → Response | Idem | Rate |
@@ -190,7 +206,7 @@ retry-after-timeout case is handled by the rotation grace window
 
 | Method+Path | Request → Response | Idem | Rate |
 |---|---|---|---|
-| GET `/map` | `MapQuery` (x, y, radius ≤ 15) → `MapChunkResponse` | — | read-heavy |
+| GET `/map` | `MapQuery` (x, y bounded to the max world size — 1000, a real bound, not a "big number"; radius ≤ 15) → `MapChunkResponse` | — | read-heavy |
 | GET `/reports` | `ReportListQuery` (cursor, filter) → `ReportListResponse` | — | read-heavy |
 | GET `/reports/:id` | — → `ReportDetailResponse` (immutable JSON snapshot) | — | read-light |
 | PATCH `/reports/:id` | `MarkReadRequest` → `OkResponse` | no² | read-light |
@@ -207,7 +223,7 @@ retry-after-timeout case is handled by the rotation grace window
 | POST `/villages/:id/market/offers` | `CreateOfferRequest` (escrow at creation, ratio cap) → `OfferCreatedResponse` | yes | market |
 | GET `/market/offers` | `OfferListQuery` → `OfferListResponse` | — | read-heavy |
 | DELETE `/market/offers/:offerId` | — → `OkResponse` (escrow returned) | yes | market |
-| POST `/market/offers/:offerId/accept` | `AcceptOfferRequest` → `OfferAcceptedResponse` | yes | market |
+| POST `/market/offers/:offerId/accept` | `AcceptOfferRequest` → `OfferAcceptedResponse` (net-imbalance pushing cap enforced — `PUSHING_CAP`) | yes | market |
 
 **Alliances & ops planner** (mechanics in [13-alliances-and-social.md](13-alliances-and-social.md))
 
@@ -217,7 +233,7 @@ retry-after-timeout case is handled by the rotation grace window
 | POST `/alliances` | `CreateAllianceRequest` → `AllianceResponse` | yes | social |
 | GET `/alliances/:id` | — → `AllianceDetailResponse` (world-scoped³) | — | read-heavy |
 | PATCH `/alliances/:id` | `UpdateAllianceRequest` → `AllianceResponse` | yes | social |
-| POST `/alliances/:id/invites` | `InviteRequest` → `OkResponse` | yes | social |
+| POST `/alliances/:id/invites` | `InviteRequest` (by player name) → `OkResponse` | yes⁴ | social |
 | GET `/invites` | — → `InviteListResponse` | — | read-light |
 | POST `/invites/:id/accept` | `Empty` → `OkResponse` | yes | social |
 | POST `/invites/:id/decline` | `Empty` → `OkResponse` | yes | social |
@@ -229,7 +245,7 @@ retry-after-timeout case is handled by the rotation grace window
 | GET `/alliances/:id/messages` | `CursorQuery` → `MessageListResponse` | — | read-heavy |
 | POST `/alliances/:id/messages` | `PostMessageRequest` (filtered) → `MessageResponse` | yes | chat |
 | DELETE `/alliances/:id/messages/:messageId` | — → `OkResponse` (officer soft-delete) | yes | social |
-| GET `/alliances/:id/war-room` | — → `WarRoomResponse` (arrival times only, never composition) | — | read-heavy |
+| GET `/alliances/:id/war-room` | — → `WarRoomResponse` (arrival times only, never composition; soonest 100 rows — a triage view, not an archive) | — | read-heavy |
 | GET `/alliances/:id/operations` | — → `OperationListResponse` | — | read-heavy |
 | POST `/alliances/:id/operations` | `CreateOperationRequest` (target, ToT `landAtSlot`) → `OperationResponse` | yes | social |
 | PATCH `/alliances/:id/operations/:opId` | `UpdateOperationRequest` → `OperationResponse` | yes | social |
@@ -237,6 +253,17 @@ retry-after-timeout case is handled by the rotation grace window
 
 ³ All by-id reads (`/players/:id`, `/alliances/:id`, `/events/:id/standings`) are scoped to
 the caller's world — closing v1's cross-world enumeration leak (anticheat §10.1).
+
+⁴ The invite/application/kick/promote sub-surface is live in v1 as of 2026-08
+(`apps/server/src/routes/alliances.ts`) and carried here as-proven: one open thread per
+`(alliance, player)` pair with a `kind` (`INVITE`/`APPLICATION`) upserted on re-send;
+`POST /invites/:id/accept` serves **both directions** (the player accepts an INVITE, an
+officer accepts an APPLICATION — the handler branches on `kind` and re-checks role and
+membership under the lock); decline is legal for the target *or* an officer of the
+alliance. Kick fans out the player-scoped `alliance:kicked` (with a normative ordering
+constraint — [10 §6](10-realtime-and-notifications.md)); role changes fan out to the
+room (live v1 emits `alliance:role-changed`; the v2 catalog in §3.9 folds role changes
+into the room-wide `alliance:updated`).
 
 **Community & events**
 
@@ -336,7 +363,8 @@ protocol version event (§3.10). Clients switch exhaustively over it.
 
 Domain specificity lives one level down, without reopening the set: `error.reason` is a
 string from the **route contract's enumerated `reasons` list** (§3.3) — `QUEUE_FULL`,
-`NOBLE_CAP`, `FARM_FULL`, `PUSH_LIMIT`, `SCHEDULE_HORIZON`, `SELF_ATTACK_FORBIDDEN`, … Each
+`NOBLE_CAP`, `FARM_FULL`, `PUSH_LIMIT` (live v1 spells it `PUSHING_CAP`; v2 renames it, see
+14 §3.3), `SCHEDULE_HORIZON`, `SELF_ATTACK_FORBIDDEN`, … Each
 reason maps to exactly one top-level code (e.g. `QUEUE_FULL` ⇒ `CONFLICT`,
 `FARM_FULL` ⇒ `INSUFFICIENT_RESOURCES` family). The taxonomy stays closed and exhaustive;
 the reasons stay closed *per route*; UI copy keys off `reason`, control flow keys off `code`.
@@ -380,7 +408,9 @@ game state, because state only ever arrives through the read path (03 §8).
 | `scheduled:launched` | player | `{commandId, originVillageId}` (D8 — reservation became a march) | `["commands"]`, `["village", id]` |
 | `report:new` | player | `{reportId, kind}` | `["reports"]` |
 | `village:lost` | player | `{villageId}` | `["villages"]`, session context |
-| `alliance:updated` | alliance | `{allianceId}` | `["alliance", id]` |
+| `alliance:updated` | alliance | `{allianceId}` | `["alliance", id]` — roster, roles, description; the room-wide face of joins/kicks/promotions |
+| `alliance:kicked` | player | `{allianceId}` (MUST fire before the socket leaves the alliance room — [10 §6](10-realtime-and-notifications.md)) | `["alliance", id]`, `["me"]` |
+| `alliance:invited` | player | `{allianceId}` | `["invites"]` |
 | `alliance:chat` | alliance | `{allianceId, messageId}` | `["alliance-messages", id]` |
 | `alliance:incoming-attack` | alliance | `{commandId, targetVillageId, arrivesAt}` (war room; arrival only, composition never) | `["war-room", id]` |
 | `world:message` | world | `{messageId}` | `["world-chat"]` |
@@ -435,6 +465,24 @@ Every response from a rate-classed route carries the draft-IETF headers; every 4
 
 Enforcement design (token buckets in Redis) is server-side and lives in
 [09-api-and-command-pipeline.md](09-api-and-command-pipeline.md); the headers are protocol.
+
+### 3.12 What a 2xx promises about timing (post-commit scheduling)
+
+A 2xx means the **state change committed** — nothing more. In v2 that sentence covers
+timing automatically: the `scheduled_event` row commits in the same transaction as the
+domain row (D3), so "committed" and "scheduled" are one fact. v1 cannot say that — its
+schedule lives in Redis, written *after* commit — so v1 converged (2026-08) on the
+contract clients MUST assume under either backend:
+
+- A mutation whose post-commit scheduling fails **still returns 2xx**. The server logs the
+  failure and the reconcile sweep resolves the row within ~60 s
+  (`apps/server/src/reconcile.ts`). Returning a 500 after commit was strictly worse: it
+  invited the client to retry a *committed* action, with only the idempotency record
+  (where present) standing between that and a double-send.
+- The response's `arriveSlot` / `completesAt` is therefore authoritative about *when the
+  effect is due*, never a claim that a timer object exists somewhere. Clients render
+  server timestamps (D13) and refetch on the resolution signal; there is no "was it
+  scheduled?" to poll for, and no error code that could ever mean it.
 
 ## 4. Design notes
 

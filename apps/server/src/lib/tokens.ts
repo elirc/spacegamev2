@@ -5,22 +5,24 @@ export interface AccessPayload {
   sub: string; // userId
   role: string;
   type: "access";
+  sid?: string;
 }
 export interface RefreshPayload {
   sub: string;
   type: "refresh";
   jti: string; // matches a RefreshToken row; rotation deletes it on use
+  sid?: string;
 }
 
 export const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
-export const signAccessToken = (userId: string, role: string) =>
-  jwt.sign({ sub: userId, role, type: "access" } as object, env.JWT_SECRET, {
+export const signAccessToken = (userId: string, role: string, sid?: string) =>
+  jwt.sign({ sub: userId, role, type: "access", sid } as object, env.JWT_SECRET, {
     expiresIn: "15m",
   });
 
-export const signRefreshToken = (userId: string, jti: string) =>
-  jwt.sign({ sub: userId, type: "refresh" } as object, env.JWT_REFRESH_SECRET, {
+export const signRefreshToken = (userId: string, jti: string, sid?: string) =>
+  jwt.sign({ sub: userId, type: "refresh", sid } as object, env.JWT_REFRESH_SECRET, {
     expiresIn: "30d",
     jwtid: jti,
   });

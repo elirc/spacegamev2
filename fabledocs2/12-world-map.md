@@ -31,7 +31,9 @@ names it explicitly: *the world map is a single Skia canvas.*
 
 v1 shipped a modest map screen backed by `GET /map` radius queries — fine at
 prototype scale, and its endpoint was enumerable by scrapers
-(`../fabledocs/anticheat.md` catalogs the map-scraping GAP). v2 rebuilds the
+(`../fabledocs/anticheat.md` catalogs the map-scraping GAP). The August 2026
+fix waves hardened that v1 path in place (coordinate bounds, batched worldgen
+probing, respawn retry — §15) without changing its shape. v2 rebuilds the
 screen on three legs: one canvas, chunked viewport data, and hard frame
 budgets. The client renders only public map facts; everything scoped or
 sensitive stays behind the read path (R1 and constraint 1 apply to maps too).
@@ -399,3 +401,50 @@ than a redo.
 - [ ] Chunk payload contains exactly the §5.2 fields — reviewed against the
       intel-leak rule, with the anti-scraping budget cross-checked in
       [15-security-and-anticheat.md](15-security-and-anticheat.md).
+
+## 15. As-built notes (August 2026): the v1 map path and worldgen, post-fix-waves
+
+The v1 codebase this pack rebuilds is still live and received three fix waves in
+August 2026. Four of those fixes live on the map/worldgen path, and each carries
+a lesson v2 must inherit — the mechanisms below are the current, verified state
+of `apps/server`, not aspiration.
+
+**Coordinate bounds match the world, not a guess.** `mapQuerySchema`
+(`packages/shared/src/schemas/index.ts`) accepted `x`/`y` up to 10,000 — ten
+times beyond the largest legal world (`adminCreateWorldSchema` caps size at
+1000). Now `x`/`y` are bounded 0–1000 and `radius` 1–15 (default 8). Harmless-
+looking slack in a query schema is free probing surface; the bound should always
+be derived from the same constant that bounds the data. (v2's chunk ids inherit
+this rule: `cx, cy` validate against the world's actual chunk grid.)
+
+**Tile probing is one range query, not N point queries.** `findFreeTileNear` and
+`seedBarbariansAround` (`apps/server/src/services/worldgen.ts`) used to issue a
+`findFirst` per candidate tile — hundreds of sequential round trips, and worse,
+*inside the battle transaction* whenever a capture rimmed a player (respawn runs
+in the resolver). The fix is the `occupiedTiles` helper: load the whole candidate
+box (±30 tiles for spawn search, the seeding radius for barbarians) with **one**
+range query into a `Set`, then probe in memory. This is §5's chunk thinking
+applied server-side: fetch by region, test by lookup.
+
+**Spawn races re-roll; deterministic conflicts map to errors.** Two simultaneous
+registrations can race for the same spawn tile; the DB's `@@unique([worldId, x,
+y])` makes one of them fail with Prisma `P2002`. The register/join paths
+(`apps/server/src/routes/auth.ts`, `routes/community.ts`) inspect `meta.target`:
+a tile collision re-rolls with a fresh spawn point; `email`/`name` collisions —
+deterministic, retrying is useless — map to `EMAIL_TAKEN`/`NAME_TAKEN`. The
+pattern to carry forward: *retry the random, surface the deterministic.*
+
+**Rim respawn is savepoint-isolated and retried.** When a capture takes a
+player's last village, the respawn runs inside the battle transaction under a
+`SAVEPOINT rim_respawn` with up to 3 attempts (`apps/server/src/workers/
+handlers.ts`). Before this wave the respawn ran unguarded inside the battle
+transaction: a routine tile race (`P2002` against a concurrent registration)
+rolled the **whole battle** back for a retry, and a persistent failure wedged
+the capture as `MARCHING` forever, poisoning every reconcile sweep behind it.
+The savepoint and the 3 attempts landed together: transient failures now retry
+with a fresh tile roll, and a persistent one sacrifices only the respawn, never
+the battle. A genuinely full world (`WORLD_FULL`, a clean taxonomy error,
+never a 500) still lets the battle commit and logs for an admin. v2's conquest
+cascade golden ("Conquest cascade" family, §4.3 of
+[16-testing-strategy.md](16-testing-strategy.md)) must cover exactly this: the
+respawn failing transiently, retrying, and never wedging the resolution.

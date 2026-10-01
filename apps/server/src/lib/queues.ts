@@ -1,5 +1,6 @@
 import { Queue } from "bullmq";
-import { redisConnection } from "./redis";
+import { producerRedis } from "./redis";
+import { withDeadline } from "./deadline";
 
 export const GAME_QUEUE = "game";
 
@@ -19,7 +20,7 @@ export interface GameJobData {
 }
 
 export const gameQueue = new Queue<GameJobData>(GAME_QUEUE, {
-  connection: redisConnection,
+  connection: producerRedis,
   defaultJobOptions: {
     // count AND age bounds — count-only retention kept stale payloads forever
     // on a quiet queue
@@ -44,7 +45,7 @@ export const scheduleGameJob = async (
   delayMs: number,
 ) => {
   const jobId = jobIdFor(name, entityId);
-  await gameQueue.add(name, { entityId }, { delay: Math.max(0, delayMs), jobId });
+  await withDeadline(gameQueue.add(name, { entityId }, { delay: Math.max(0, delayMs), jobId }));
   return jobId;
 };
 
@@ -53,16 +54,23 @@ export const scheduleGameJobs = async (
   jobs: Array<{ name: GameJobName; entityId: string; delayMs: number }>,
 ) => {
   if (jobs.length === 0) return;
-  await gameQueue.addBulk(
+  await withDeadline(gameQueue.addBulk(
     jobs.map((j) => ({
       name: j.name,
       data: { entityId: j.entityId },
       opts: { delay: Math.max(0, j.delayMs), jobId: jobIdFor(j.name, j.entityId) },
     })),
-  );
+  ));
 };
 
 export const removeGameJob = async (jobId: string) => {
-  const job = await gameQueue.getJob(jobId);
-  if (job) await job.remove().catch(() => undefined);
+  const job = await withDeadline(gameQueue.getJob(jobId));
+  if (job) {
+    try { await withDeadline(job.remove()); }
+    catch (err) {
+      // An active worker may already own it. Its database claim will no-op
+      // after cancellation; connection/timeouts must still reach the caller.
+      if (!(err instanceof Error) || !/locked/i.test(err.message)) throw err;
+    }
+  }
 };

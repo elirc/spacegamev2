@@ -12,22 +12,35 @@ Verdicts used throughout:
 | **GAP** | Exploitable, bounded damage. Should be fixed. |
 | **HOLE** | Exploitable, world-ruining or trivially automatable. Fix before any real launch. |
 
-**Summary of findings:** the server-authoritative core is genuinely sound — no
-way was found for a modified client to fabricate resources, troops, timers, or
-battle outcomes, and the two classic dupe races are closed and regression-tested.
-Every finding below is in the *rules and social* layer instead: economy transfer
-rules, automation, alt accounts, leaderboard farming, and forensics. That is the
-normal shape of this genre's cheating, and it is where all remaining work is.
+**Summary of findings** *(updated 2026-08 after three hardening waves)*: the
+server-authoritative core is genuinely sound — no way was found for a modified
+client to fabricate resources, troops, timers, or battle outcomes, and the two
+classic dupe races are closed and regression-tested. Every finding below is in
+the *rules and social* layer instead: economy transfer rules, automation, alt
+accounts, leaderboard farming, and forensics. That is the normal shape of this
+genre's cheating, and it is where all remaining work is.
 
-- **4 HOLEs**: self-attack resource shuttle, unrestricted resource pushing,
-  event-score farming, unrestricted botting.
-- **9 GAPs**: predictable RNG, no email verification / ban evasion, refresh-token
-  irrevocability, in-memory rate limits, map scraping, unmoderated player and
-  village names, no world-chat moderation tooling, cross-world info leaks,
-  push-token hijack.
-- **Zero forensic capability today**: no IP, no device id, no session log, no
-  action log. Detection of everything above is currently impossible after the
-  fact — this is the highest-leverage single fix.
+Status after the waves (the **Closed holes ledger** in §14 maps each fix to
+its regression test):
+
+- **CLOSED since the original audit**: self-attack resource shuttle (§3.1,
+  including the mid-flight-capture variant), unrestricted resource pushing
+  (§3.2 — direct-send cap, its race, and the lopsided-offer channel),
+  merchant over-commit (§3.3), refresh-token irrevocability (§7.2),
+  case-variant name impersonation (§9.1), world-chat moderation tooling
+  (§9.2, partially), cross-world event standings (§10.1, partially), the
+  per-process `@fastify/rate-limit` store and the X-Forwarded-For spoof
+  (§8.1, partially).
+- **2 HOLEs remain**: event-score farming via BARB_HUNT (§6.1 — the LOOT_RACE
+  self-shuttle leg is closed) and unrestricted botting (§4.1).
+- **GAPs remaining**: predictable RNG, no email verification / ban evasion,
+  in-memory custom rate limiters, map scraping, unmoderated player and village
+  names (denylist quality), socket re-auth, cross-world reads on
+  `/players/:id` and `/alliances/:id`, push-token hijack.
+- **Near-zero forensic capability**: no IP, no device id, no session log, no
+  action log — and retention now *prunes* reports after 30 days and shipments
+  after ~25h (§15). Detection of most abuse is still impossible after the
+  fact — the action log remains the highest-leverage single fix.
 
 ---
 
@@ -81,8 +94,35 @@ quantity before the command is created
 resources; concurrent sends cannot march one garrison twice. Both are pinned by
 integration tests (*"PARALLEL-SPEND RACE"*, *"TROOP-DUPE RACE"*). Cross-village
 invariants that a single row lock cannot cover (noble cap, player point totals,
-alliance member cap) escalate to a `Player`/`Alliance` row lock in a fixed
-village → player → alliance order.
+alliance member cap, the 24h transfer cap) escalate to a `Player`/`Alliance`
+row lock in a fixed village → player → alliance order.
+
+**Support dies with regime change.** Ownership of a stationed support stack is
+*derived* (`supportFromVillage.playerId`), never stored — so any code path
+that changes a village's owner must clean up the stacks that derivation
+covers, or the new owner inherits (i.e. can steal) them. Both such paths now
+do: conquest deletes the captured village's support stationed elsewhere and
+cancels its in-flight SUPPORT commands
+([workers/handlers.ts](../apps/server/src/workers/handlers.ts)); account
+deletion does the same *before* barbarianizing the villages
+([routes/misc.ts](../apps/server/src/routes/misc.ts)) — afterwards the filter
+matches nothing and the stacks would persist as unrecallable ghost defense.
+Any future owner-changing feature (village gifting, admin transfer) must
+preserve this invariant.
+
+**Optional sub-work cannot abort a game mutation.** Tutorial rewards and the
+rim respawn run inside Postgres `SAVEPOINT`s: an attacker who engineered a
+failure in the optional step (e.g. a tutorial edge case) used to be able to
+abort the caller's whole transaction — a griefing primitive against battle
+resolution. Now the savepoint rolls back alone and the main mutation commits.
+
+**Case-variant impersonation is blocked at the DB.** Player names and alliance
+tags are unique per world on `lower(name)` / `lower(tag)` (functional unique
+indexes, migration `ci_unique_names`) — "Bob" and "bob" cannot coexist, and
+the app-level insensitive pre-checks are advisory rather than load-bearing.
+Admin renames are validated against the same `playerNameSchema` as
+registration, so support staff cannot accidentally create a name the rules
+forbid.
 
 **Replays and double-resolution are impossible.** Every worker handler begins
 with an atomic claim (`updateMany … where status = 'MARCHING'`, or `deleteMany`),
@@ -90,16 +130,17 @@ so re-delivered jobs, the reconcile sweep, and concurrent workers all no-op
 safely.
 
 **Authorization is not derived from the token.** `authenticate()` reads `role`,
-`bannedAt`, and `premiumUntil` from the database on every request
-([plugins/auth.ts:28](../apps/server/src/plugins/auth.ts#L28)). A forged `role:
+`bannedAt`, and `premiumUntil` from the database on every request — now in a
+single user+players query
+([plugins/auth.ts:38-56](../apps/server/src/plugins/auth.ts#L38-L56)). A forged `role:
 "ADMIN"` claim is worthless: even if the signature were valid, `req.userRole`
 comes from the DB row. Premium queue slots likewise.
 
-**Mass-assignment is blocked.** Two admin routes pass a request body straight
-into Prisma (`prisma.world.create({data: body})`,
-`tx.alliance.update({data: body})`), which is safe only because Zod 3 objects
-strip unknown keys by default. It works, but it is one dependency default away
-from a privilege bug — see remediation P2-4.
+**Mass-assignment is blocked.** A few routes pass a request body straight
+into Prisma (`tx.world.create({data: body})`, `tx.newsCard.create({data:
+body})`, `tx.alliance.update({data: body})`), which is safe only because Zod 3
+objects strip unknown keys by default. It works, but it is one dependency
+default away from a privilege bug — see remediation P2-22.
 
 **The socket is not an attack surface.** The server registers zero inbound
 handlers ([lib/socket.ts](../apps/server/src/lib/socket.ts)); a client cannot
@@ -114,134 +155,99 @@ another.
 
 ## 3. Economy exploits
 
-### 3.1 Self-attack resource shuttle — **HOLE**
+### 3.1 Self-attack resource shuttle — **CLOSED** *(was HOLE)*
 
-**How.** `sendCommand()` blocks only `originVillageId === targetVillageId`
-([services/commands.ts:89](../apps/server/src/services/commands.ts#L89)). Nothing
-stops attacking *another village you own*. The battle resolves normally, and
-since `computeLoot()` runs whenever `attackerWon && survivors > 0`, the attacker
-loots their own village and the RETURN command carries the goods home.
+**How it worked.** `sendCommand()` blocked only
+`originVillageId === targetVillageId`. Nothing stopped attacking *another
+village you own*. The battle resolved normally, and since `computeLoot()` ran
+whenever `attackerWon && survivors > 0`, the attacker looted their own village
+and the RETURN command carried the goods home. Against an empty village with
+no wall, `defPower <= 0` → **win with zero losses**: a free, merchant-free,
+cap-free resource shuttle that bypassed the Market entirely — and the cheapest
+possible LOOT_RACE score generator (§6.1).
 
-If the target village has no garrison and `WALL` at level 0, `defPower <= 0` and
-`resolveBattle()` returns the "undefended village" branch — **attacker wins with
-zero losses**. So a player can move resources between their own villages for free,
-using troops as unlimited carriers, completely bypassing the Market, the merchant
-cap, and the trade ratio rules.
+**The fix, both halves shipped.** The rule chosen was the simple one — forbid
+it outright:
 
-Worse, this is the cheapest possible LOOT_RACE score generator (see §6.1).
+- **Send time**: `sendCommand()` rejects `kind === "ATTACK"` where
+  `target.playerId === playerId` with `BAD_TARGET`
+  ([services/commands.ts](../apps/server/src/services/commands.ts)).
+  Regression test: *"attacking your own village is rejected (lossless
+  self-farming exploit)"*.
+- **Arrival time** — the half a send-time check cannot see: an attack landing
+  on a village the attacker captured **mid-flight** (wave 2 of a noble train)
+  would still have been a self-attack at resolution. `resolveArrival()` now
+  bounces it: the army turns around without a battle, no loot, no event
+  progress, and the attacker gets a SYSTEM report of kind `"attack-bounced"`
+  ([workers/handlers.ts](../apps/server/src/workers/handlers.ts)). Regression
+  test: *"mid-flight self-capture: an attack landing on a village you now own
+  bounces home without a battle"*. The bounce also protects allied support
+  rushed into the freshly captured village from being killed by its new
+  owner's own follow-up wave.
 
-**Current defence.** `decideCapture()` correctly refuses to drop loyalty on your
-own village — but that is the only self-attack special case in the code.
+`decideCapture()` retains its own guard (no loyalty drop on your own village),
+so the rule is enforced independently at three layers.
 
-**Fix.** Decide the intended rule and enforce it in `sendCommand()`. Simplest and
-most defensible is to forbid it outright:
+### 3.2 Unrestricted resource pushing — **CLOSED** *(was HOLE)*
 
-```ts
-// services/commands.ts — inside sendCommand(), after loading target
-if (kind === "ATTACK" && target.playerId === playerId) {
-  throw new GameError("BAD_TARGET", "You cannot attack your own villages");
-}
-```
+**How it worked.** `sendResources()` required only: a Market, enough
+merchants, same world, and a target village with an owner. **No ratio cap, no
+relationship requirement, no volume cap** — the classic pushing attack in
+full: register alt accounts, farm or feed them, funnel everything into one
+main. `createOffer()` enforced `tradeRatioOk()` at 3:1, but direct send simply
+skipped the rule.
 
-If self-attacks must stay (some players use them to test wall strength), then
-zero the loot instead, in `resolveArrival()`:
+**What shipped** (the original proposal here — a `ResourceTransfer` ledger
+with a points-relative receiver budget — is superseded; the shipped design
+derives the same accounting from `TradeShipment` rows instead of a new table):
 
-```ts
-const selfAttack = attackerPlayerId != null && target.playerId === attackerPlayerId;
-if (battle.attackerWon && sumCounts(survivors) > 0 && !selfAttack) { /* loot */ }
-```
+1. **Direct-send cap.** Sends to another player count against
+   `DIRECT_SEND_DAILY_CAP` (100,000 resources,
+   [config/market.ts](../packages/shared/src/config/market.ts)) per
+   sender→receiver pair per rolling 24h, aggregated from `TradeShipment`
+   history across both players' villages. Your own villages are exempt.
+   Error code: `PUSHING_CAP`. Test: *"caps direct sends to another player per
+   rolling 24h; own villages exempt"*.
+2. **The cap check is atomic per player.** The aggregate is guarded by the
+   sender's `Player` row lock (taken after the village lock, in the canonical
+   order) — without it, two sends from two *different* villages of the same
+   player serialize on different village locks and could both pass at
+   90k/100k. Test: *"PUSHING-CAP RACE: concurrent sends from two villages
+   cannot both slip under the cap"*.
+3. **The offer channel counts too.** Exactly as the original audit predicted,
+   lopsided offers became the workaround: post 3000-for-1000 all day, have the
+   accomplice snipe each one — 2000 net per round-trip inside the 3:1 ratio,
+   no ceiling. `acceptOffer()` now computes the **net imbalance** between the
+   two players (sends plus offer-flow one way, minus offer-flow back) and
+   charges it against the same 24h cap, under the same player-row lock so it
+   serializes with `sendResources()`. Balanced trades net ~0 and are
+   unaffected; own villages exempt. A supporting index —
+   `TradeShipment(fromVillageId, kind, departedAt)` — keeps the aggregate
+   cheap as history grows.
 
-…and skip `recordEventProgress()` for self-attacks either way.
+**What deliberately did not ship**: a points-relative receiver budget (the
+flat pair-cap is simpler and closes the funnel; revisit if 100k/day/pair ×
+many alts proves farmable in practice), and the ledger-as-detection-dataset.
+The detection queries in §13 now have to aggregate `TradeShipment` — which
+retention prunes ~25h after completion (§15) — so "top receiver/sender pairs
+by 7-day volume" is **not currently answerable**. That is a real forensics
+regression to weigh against the storage win.
 
-### 3.2 Unrestricted resource pushing — **HOLE**
+### 3.3 Trade offers over-commit merchants — **CLOSED** *(was GAP)*
 
-**How.** `sendResources()`
-([services/market.ts:77](../apps/server/src/services/market.ts#L77)) requires
-only: a Market, enough merchants, same world, and a target village with an owner.
-There is **no ratio cap, no relationship requirement, and no volume cap**. So the
-classic pushing attack works in full: register alt accounts, farm them or simply
-feed them, and funnel everything into one main. Because merchants return, the
-throughput limit is just Market level and distance.
-
-Note the asymmetry: `createOffer()` *does* enforce `tradeRatioOk()` at 3:1
-([config/market.ts:26](../packages/shared/src/config/market.ts#L26)). The
-anti-pushing rule exists — direct send simply skips it.
-
-**Current defence.** None on direct send.
-
-**Fix.** This genre's standard answer is a points-relative transfer budget. Add a
-`ResourceTransfer` ledger and enforce a rolling cap sized by the *receiver's*
-points, so feeding a tiny alt into a giant main is impossible:
-
-```prisma
-model ResourceTransfer {
-  id           String   @id @default(uuid())
-  worldId      String
-  fromPlayerId String
-  toPlayerId   String
-  total        Int
-  createdAt    DateTime @default(now())
-  @@index([toPlayerId, createdAt])
-  @@index([fromPlayerId, createdAt])
-}
-```
-
-```ts
-// in sendResources(), after resolving the target's owner
-if (target.playerId !== params.playerId) {
-  const receiver = await tx.player.findUniqueOrThrow({
-    where: { id: target.playerId }, select: { points: true },
-  });
-  const since = new Date(Date.now() - 24 * 3_600_000);
-  const already = await tx.resourceTransfer.aggregate({
-    where: { toPlayerId: target.playerId, createdAt: { gte: since } },
-    _sum: { total: true },
-  });
-  const cap = PUSH_CAP_BASE + receiver.points * PUSH_CAP_PER_POINT;
-  if ((already._sum.total ?? 0) + total > cap) {
-    throw new GameError("PUSH_LIMIT", "That village cannot receive that much support today");
-  }
-  await tx.resourceTransfer.create({
-    data: { worldId: origin.worldId, fromPlayerId: params.playerId, toPlayerId: target.playerId, total },
-  });
-}
-```
-
-Apply the same accounting to accepted offers (the escrowed-goods leg), otherwise
-a 3:1 offer chain becomes the new pushing channel. Put `PUSH_CAP_BASE` and
-`PUSH_CAP_PER_POINT` in `packages/shared/src/config/market.ts` with the other
-tunables.
-
-The ledger doubles as the detection dataset: a query for "top receiver/sender
-pairs by 7-day volume" surfaces alt farms immediately.
-
-### 3.3 Trade offers over-commit merchants — **GAP**
-
-**How.** `availableMerchants()` counts merchants tied up in `TradeShipment` rows
-only ([services/market.ts:21](../apps/server/src/services/market.ts#L21)). Open
-offers reserve nothing. Ten offers each sized to a player's full merchant
-capacity all pass the check; when all ten are accepted, the offerer's goods leg
-ships regardless (deliberately — the comment at
-[market.ts:245](../apps/server/src/services/market.ts#L245) explains why), so
-`availableMerchants()` goes negative.
-
-**Impact is bounded**: goods were escrowed at offer creation, so there is no
-resource dupe. The player just over-serves shipments and blocks their own future
-trades. It is still an inconsistency that lets one village exceed its stated
+**How it worked.** `availableMerchants()` counted merchants tied up in
+`TradeShipment` rows only; open offers reserved nothing. Ten offers each sized
+to full merchant capacity all passed the check, and when accepted the goods
+leg shipped regardless, driving availability negative. Impact was bounded
+(goods were escrowed, so no dupe) but a village could exceed its stated
 throughput.
 
-**Fix.** Count open offers in the availability calculation:
-
-```ts
-const reserved = await tx.tradeOffer.aggregate({
-  where: { villageId, status: "OPEN" },
-  _sum: { offerWood: true, offerClay: true, offerIron: true },
-});
-const reservedMerchants = merchantsNeeded(
-  (reserved._sum.offerWood ?? 0) + (reserved._sum.offerClay ?? 0) + (reserved._sum.offerIron ?? 0),
-);
-return merchantsForLevel(marketLevel) - (out._sum.merchantCount ?? 0) - reservedMerchants;
-```
+**Fix shipped**, essentially as proposed: `availableMerchants()`
+([services/market.ts](../apps/server/src/services/market.ts)) subtracts
+merchants reserved by OPEN offers, and offers are additionally capped at
+`MAX_OPEN_OFFERS_PER_VILLAGE` (10) so the reservation query stays bounded.
+Tests: *"open offers reserve merchants — capacity cannot be oversubscribed"*
+and *"caps open offers per village"* in `hardening.integration.test.ts`.
 
 ### 3.4 Build-queue cancel refund — **SOLID**
 
@@ -396,42 +402,46 @@ that never attack each other, accounts whose resource flow is one-directional
 
 ## 6. Leaderboard and event manipulation
 
-### 6.1 Event-score farming — **HOLE**
+### 6.1 Event-score farming — **HOLE** *(narrowed: self-attack leg closed)*
 
 `recordEventProgress()` is called from the battle worker whenever
 `attackerPlayerId && battle.attackerWon`
-([handlers.ts:338-349](../apps/server/src/workers/handlers.ts#L338-L349)). Two
-event types are farmable to absurdity:
+([handlers.ts:392-404](../apps/server/src/workers/handlers.ts#L392)).
 
-**BARB_HUNT** awards `+1` for *any* won battle against a barbarian village.
-Barbarian villages are created from `STARTING_BUILDINGS`, which contains no
-`WALL` ([config/buildings.ts:88](../packages/shared/src/config/buildings.ts#L88)),
-and only 50% of them get a garrison
-([worldgen.ts:55](../apps/server/src/services/worldgen.ts#L55)). Against an
-empty, wall-less barbarian, `defPower <= 0` → win with **one spearman and zero
-losses**. Send one spear at a nearby empty barbarian, over and over: score is
-limited only by travel time and the 30/min command cap. That is potentially tens
-of thousands of points for no resource cost, and the prize is 20,000 of each
-resource.
+**LOOT_RACE via self-attack — CLOSED.** The pure round-trip that cost nothing
+(§3.1's shuttle) no longer exists: self-attacks are rejected at send time and
+bounce without a battle at arrival, so no loot and no event progress. Looting
+*other* players and barbarians remains the intended way to score. (But see
+§15 residual risks — a *consenting* accomplice is still lootable.)
 
-**LOOT_RACE** counts looted totals — including loot from the self-attack shuttle
-of §3.1, which is a pure round-trip that costs nothing.
+**BARB_HUNT — STILL OPEN.** It awards `+1` for *any* won battle against a
+barbarian village. Barbarian villages are created from `STARTING_BUILDINGS`,
+which contains no `WALL`
+([config/buildings.ts](../packages/shared/src/config/buildings.ts)), and only
+~50% get a garrison ([worldgen.ts](../apps/server/src/services/worldgen.ts)).
+Against an empty, wall-less barbarian, `defPower <= 0` → win with **one
+spearman and zero losses**. Send one spear at a nearby empty barbarian, over
+and over: score is limited only by travel time and the 30/min command cap —
+potentially tens of thousands of points for no resource cost, for a prize of
+20,000 of each resource.
 
-POINTS_SPRINT is fine: it scores a building-points delta, which cannot be farmed.
+POINTS_SPRINT is fine: it scores a building-points delta, which cannot be
+farmed — and since the hardening waves its start (baseline snapshot) is
+transactional and mid-sprint joiners get baselines, so it cannot be *broken*
+either.
 
-**Fix.**
+**Remaining fix (BARB_HUNT).**
 1. Only score battles that were *contested*: require `battle.defPower > 0`, or a
    minimum attacker loss, or scale the award by defender power.
-2. Skip `recordEventProgress()` entirely when `target.playerId === attackerPlayerId`.
-3. Score BARB_HUNT per *distinct* village per window rather than per battle, or
+2. Score BARB_HUNT per *distinct* village per window rather than per battle, or
    award points proportional to the barbarian's points.
-4. Add a per-player-per-event daily score ceiling as a blunt backstop.
+3. Add a per-player-per-event daily score ceiling as a blunt backstop.
 
 ```ts
-// handlers.ts, replacing the current block
+// handlers.ts, replacing the current block (self-attack is already impossible
+// here — resolveArrival bounces before this point)
 const contested = battle.defPower > 0;
-const selfAttack = attackerPlayerId != null && target.playerId === attackerPlayerId;
-if (attackerPlayerId && battle.attackerWon && contested && !selfAttack) {
+if (attackerPlayerId && battle.attackerWon && contested) {
   await recordEventProgress(target.worldId, attackerPlayerId, "LOOT",
     loot.wood + loot.clay + loot.iron, tx);
   if (target.playerId === null) {
@@ -463,8 +473,8 @@ points are summed from members at read time.
 Battle luck and the loyalty hit both come from `Math.random()`:
 
 ```ts
-const luck = (Math.random() * 2 - 1) * 0.15;          // handlers.ts:295
-const loyaltyHit = rollLoyaltyHit(Math.random());     // handlers.ts:353
+const luck = (Math.random() * 2 - 1) * LUCK_RANGE;    // handlers.ts:326
+const loyaltyHit = rollLoyaltyHit(Math.random());     // handlers.ts:408
 ```
 
 V8's `Math.random()` is xorshift128+ — fast, and **not** cryptographically
@@ -472,8 +482,8 @@ secure. Its internal state is recoverable from a modest number of consecutive
 outputs (V8 generates a cache of 64 values and returns them in reverse order,
 which makes recovery more tractable, not less). And Warband **publishes the
 outputs**: `battle.luck` is written verbatim into both battle reports, and the
-loyalty hit is written into the conquest report
-([handlers.ts:466-471](../apps/server/src/workers/handlers.ts#L466-L471)).
+loyalty hit is written into the attacker's report
+([handlers.ts:566-570](../apps/server/src/workers/handlers.ts#L566-L570)).
 
 An attacker who fires a burst of attacks and reads back the luck values has a
 sequence of raw RNG outputs and could attempt state recovery to predict future
@@ -498,25 +508,26 @@ const loyaltyHit = randomInt(LOYALTY_HIT_MIN, LOYALTY_HIT_MAX + 1);
 it `randomInt(0, 1e9) / 1e9`. Worldgen's `Math.random()` calls are harmless and
 can stay.
 
-### 7.2 Refresh tokens cannot be revoked — **GAP**
+### 7.2 Refresh tokens cannot be revoked — **CLOSED** *(was GAP)*
 
-Refresh tokens are stateless JWTs with a 30-day lifetime
-([lib/tokens.ts:19](../apps/server/src/lib/tokens.ts#L19)). `POST /auth/refresh`
-issues a fresh pair but the old refresh token stays valid until natural expiry —
-there is no rotation, no reuse detection, no `jti`, and no denylist. A stolen
-refresh token grants 30 days of access. There is also no password-change endpoint
-and therefore no way for a player to invalidate stolen sessions.
+The original finding: stateless 30-day JWTs, no rotation, no `jti`, no
+denylist — a stolen refresh token granted 30 days of access with no recourse.
 
-The ban path *is* covered (every entry point re-checks `bannedAt`), so an
-administrator can always cut off an account. The gap is player-controlled
-revocation and theft response.
+**What shipped.** Refresh tokens now carry a `jti` that must match a live
+`RefreshToken` row ([lib/tokens.ts](../apps/server/src/lib/tokens.ts),
+`schema.prisma`). `POST /auth/refresh` deletes the row on use — each token is
+redeemable **exactly once** — so a replayed (stolen-and-already-used) token
+simply fails. `POST /auth/logout` revokes the presented session;
+logout-everywhere deletes all of a user's rows; bans and account deletion do
+the same server-side; expired rows are purged hourly by the reconcile sweep.
+Legacy pre-rotation tokens (no `jti`) are rejected outright. Tests: *"rotates:
+a refresh token can be redeemed exactly once"*, *"logout revokes the session;
+everywhere revokes all sessions"*.
 
-**Fix.** Add a `RefreshToken` table (`id`/`jti`, `userId`, `familyId`,
-`expiresAt`, `revokedAt`, `replacedById`). On refresh: verify the `jti` is
-current, rotate it, and mark the old one replaced. If a *replaced* token is
-presented, revoke the whole family — that is the standard reuse-detection signal
-for a stolen token. Add `POST /auth/change-password` and
-`POST /auth/logout-all`, both revoking every family for the user.
+**Still worth doing** (deliberately deferred): family/reuse *detection* — the
+current model fails the replay but does not treat it as a theft signal that
+revokes the sibling chain — and `POST /auth/change-password`, which still does
+not exist.
 
 ### 7.3 Sockets are authenticated once, forever — **GAP**
 
@@ -533,11 +544,17 @@ periodic (5-minute) re-verification in the socket layer that re-checks
 ### 7.4 Push-token hijacking — **GAP**
 
 `POST /me/push-token` stores whatever string the client sends
-([routes/villages.ts:238](../apps/server/src/routes/villages.ts#L238)) with no
-ownership proof. Set it to a *victim's* Expo push token and your own game
-notifications get delivered to their phone — an unlimited, hard-to-trace
-harassment channel that also burns Expo quota. Expo push tokens are not secret;
-they leak through logs and support requests.
+([routes/villages.ts](../apps/server/src/routes/villages.ts),
+`pushTokenSchema` is length-validation only) with no ownership proof. Set it
+to a *victim's* Expo push token and your own game notifications get delivered
+to their phone — an unlimited, hard-to-trace harassment channel that also
+burns Expo quota. Expo push tokens are not secret; they leak through logs and
+support requests.
+
+Since the hardening waves, `DeviceNotRegistered` tickets from Expo prune the
+dead token server-side ([lib/push.ts](../apps/server/src/lib/push.ts),
+`push.unit.test.ts`) — good hygiene, but it does nothing against a *valid*
+hijacked token.
 
 **Fix.** Validate the shape at write time with `Expo.isExpoPushToken()`, and
 enforce uniqueness — a token registered to one user must be cleared from any
@@ -548,31 +565,48 @@ either device transfer or abuse). Rate-limit the endpoint and log changes.
 
 ## 8. Rate limiting, DoS, and scraping
 
-### 8.1 All rate limiting is per-process — **GAP**
+### 8.1 Rate limiting: partly Redis-backed, partly per-process — **GAP** *(narrowed)*
 
-Three separate limiters, all in-memory:
+Current state of the four limiters:
 
 | Limiter | Location | Scope |
 |---|---|---|
-| `@fastify/rate-limit` on auth routes | [app.ts:21](../apps/server/src/app.ts#L21) | per-IP, per-process (default store) |
+| `@fastify/rate-limit`, global 300/min + auth overrides | [app.ts](../apps/server/src/app.ts) | per-IP, **Redis-backed** — holds across instances |
 | Command limiter, 30/min | [routes/commands.ts:14](../apps/server/src/routes/commands.ts#L14) | per-player, per-process |
-| Chat limiters, 5/10s | [lib/moderation.ts:7](../apps/server/src/lib/moderation.ts#L7) | per-player, per-process |
+| Chat limiters, 5/10s | [lib/moderation.ts](../apps/server/src/lib/moderation.ts) | per-player, per-process |
+| Socket handshake limiter, 20/10s | [lib/socket.ts](../apps/server/src/lib/socket.ts) | per-IP, per-process |
 
-On one instance these work. On N instances every limit becomes N× as generous,
-and a load balancer distributing round-robin makes that automatic rather than
-something the attacker has to engineer.
+**Fixed since the audit.** The HTTP limiter got its Redis store — on a
+*dedicated fail-fast connection* with `skipOnError: true`, because sharing
+BullMQ's `maxRetriesPerRequest: null` connection made a Redis outage hang
+every HTTP request including `/health` (see readme §15). Fail open was the
+deliberate choice: an outage serves unthrottled rather than not at all.
 
-**Fix.** Give `@fastify/rate-limit` its Redis store, and reimplement
-`makeRateLimiter` and `commandAllowed` on Redis (`INCR` + `EXPIRE`, or a sorted
-set for a true sliding window). Both are small, contained changes — do them
-*before* the second instance, not after.
+Also fixed: **the handshake limiter's IP key can no longer be spoofed.**
+Behind a proxy (`TRUST_PROXY=true`) it keys on the **rightmost**
+`X-Forwarded-For` hop — the one appended by the trusted proxy. The leftmost
+value is attacker-controlled behind appending proxies: a client could present
+a fresh fake IP per connect (bypassing the limit entirely) or a victim's IP
+(consuming their bucket). Without `TRUST_PROXY` the raw TCP peer address is
+used, which behind a proxy would collapse all players into one bucket — set
+the var in any proxied deployment.
+
+**Remaining.** The command, chat, and handshake limiters are still per-process
+`Map`s: N instances multiply those limits by N, automatically under
+round-robin load balancing. Reimplement on Redis (`INCR` + `EXPIRE`, or a
+sorted set for a true sliding window) *before* the second instance. Note
+`skipOnError` is also a policy choice worth revisiting for the *auth* routes
+specifically — fail-open registration during a Redis outage re-opens the
+cheap-DoS window while it lasts.
 
 ### 8.2 Map and API scraping — **GAP**
 
 `GET /map` returns up to a 31×31 tile block (`radius` max 15) = 961 villages per
 request, with owner names, alliance tags, and points. A 500×500 world is
-therefore fully enumerable in ~260 unauthenticated-in-cost requests, and there is
-no rate limit on the route. Same for `/rankings` (100 rows/page) and
+therefore fully enumerable in ~260 cheap requests. The global 300/min per-IP
+limit now applies (so full enumeration takes about a minute rather than
+seconds, and coordinates are schema-bounded to the 1000 max world size), but
+there is still no map-specific limit. Same for `/rankings` (100 rows/page) and
 `/market/offers`.
 
 This is what feeds external "map tools" — which is not catastrophic (the map is
@@ -583,24 +617,28 @@ seconds is a load concern as worlds grow.
 hundreds), and consider requiring the requested chunk to be within some distance
 of the player's own villages or previously-scouted area.
 
-### 8.3 Expensive endpoints have no limits — **GAP**
+### 8.3 Expensive endpoints — **largely CLOSED** *(was GAP)*
 
-`GET /villages` loops `villageView()` sequentially; each iteration is ~8 queries
-plus a 3-query `usedPopulation()`. A 20-village player triggers ~200 queries per
-call, and nothing stops calling it in a loop. Same shape for `GET /events`, which
-loops `eventStandings()` per event.
+The amplification is gone: `GET /villages` is now ~10 queries total regardless
+of village count (`villageViews` + `peekVillages`, see readme §2),
+`/build-options` is one query, `GET /me` runs without pinning a transaction,
+`GET /events` runs its (≤4) bounded top-10 standings in parallel, and the
+alliance war room is capped at its soonest 100 rows. The global 300/min per-IP
+limit now covers every route, so even the cheap reads have a ceiling.
 
-**Fix.** Batch `GET /villages` into set-based queries, and add per-player limits
-to the heavy read endpoints. (This is the same finding as readme §14.4, from the
-abuse side rather than the performance side.)
+Remaining, mild: standings/rankings are computed live with no TTL cache (a
+deliberate product decision — exactness over caching), so `/rankings` remains
+the most attractive endpoint to hammer within the 300/min budget. Revisit if
+it shows up in load profiles.
 
 ### 8.4 Fake-attack griefing — **GAP**
 
 Incoming attacks are always visible with exact arrival times, and there is no cap
 on concurrent outgoing commands beyond 30/min. A griefer can keep thousands of
 one-spearman "fake" attacks in flight against a single player, drowning the real
-attack in noise and filling the war room. The push throttle (30s per
-`(player, title)` pair) correctly blunts the notification-spam half of this.
+attack in noise. The push throttle (30s per `(player, title)` pair) blunts the
+notification-spam half, and the war room's 100-row cap bounds the alliance-view
+half — but the defender's own village screen still lists every fake.
 
 **Fix.** Cap concurrent outgoing ATTACK commands per attacker→defender pair (a
 handful is enough for real tactics), and/or require a minimum army value to
@@ -610,74 +648,87 @@ register as an incoming attack in the defender's UI.
 
 ## 9. Moderation and content
 
-### 9.1 Player and village names bypass the profanity filter — **GAP**
+### 9.1 Player and village names bypass the profanity filter — **GAP** *(narrowed)*
 
-`isClean()` is called on alliance tags and names and on world-chat messages —
-and nowhere else (verified: three call sites, in
-[routes/alliances.ts](../apps/server/src/routes/alliances.ts) at alliance create
-and update, and [routes/community.ts](../apps/server/src/routes/community.ts) at
-world-chat post).
+`isClean()` is now called on alliance tags and names, world-chat messages,
+**and alliance chat** (the alliance-chat gap from the original audit is closed
+and pinned by *"alliance chat rejects profanity (parity with world chat)"* in
+`hardening.integration.test.ts`; whitespace-only messages are rejected too).
+Still not filtered:
 
 - `registerSchema.playerName` — regex-validated for characters, **not filtered**.
 - `renameVillageSchema` (`PATCH /villages/:id`) — length only, **not filtered**.
 - `joinWorldSchema.playerName` — **not filtered**.
-- `allianceMessageSchema` (alliance chat) — **not filtered**.
 
 Player and village names appear on the public map and in every ranking, which
 makes them the highest-visibility text in the game and the obvious place to put
-a slur.
+a slur. A related but distinct vector — registering `bob` to impersonate
+`Bob` — is closed at the DB by the case-insensitive unique indexes (§2).
 
-**Fix.** Call `isClean()` on all four. Also note the filter itself is a 5-word
-substring denylist ([lib/moderation.ts:2](../apps/server/src/lib/moderation.ts#L2))
-with no normalization, so `f u c k`, `fvck`, and `𝐟𝐮𝐜𝐤` all pass while "Scunthorpe"
+**Fix.** Call `isClean()` on the three name paths. Also note the filter itself
+is a 5-word substring denylist
+([lib/moderation.ts](../apps/server/src/lib/moderation.ts)) with no
+normalization, so `f u c k`, `fvck`, and `𝐟𝐮𝐜𝐤` all pass while "Scunthorpe"
 fails. Replace with a maintained library plus Unicode confusable normalization,
 and — more importantly — add player reporting, because no denylist survives
 contact with players.
 
-### 9.2 No moderation tooling for world chat — **GAP**
+### 9.2 World-chat moderation — **partially CLOSED** *(was GAP)*
 
-`WorldMessage` has a `deletedAt` column and the read path filters on it, but
-**no endpoint ever sets it**. World chat is therefore unmoderatable through the
-API. Alliance chat at least lets officers soft-delete. There is also no player
-report flow anywhere, and the admin surface has no way to view or delete chat.
+**Fixed**: `DELETE /admin/world-messages/:id`
+([routes/admin.ts](../apps/server/src/routes/admin.ts)) soft-deletes via
+`deletedAt`, 404s if already deleted, and writes its audit row in the same
+transaction. Test: *"admins can delete world-chat messages (audited)"*.
+Alliance chat retains officer soft-delete.
 
-**Fix.** Add `DELETE /admin/world-chat/:messageId` (audited), a mute mechanism
-(`Player.mutedUntil`, checked in both chat POSTs), and a `Report`/`Flag` table
-plus `POST /reports/player` so players can escalate.
+**Still missing**: a mute mechanism (`Player.mutedUntil`, checked in both chat
+POSTs) and a player-report flow (`POST /reports/player` + a `Flag` table) so
+abuse can be escalated by players instead of found by admins.
 
-### 9.3 Admin actions are audited — **SOLID**
+### 9.3 Admin actions are audited — **SOLID** *(strengthened)*
 
-Every `/admin/*` route writes an `AdminAuditLog` row including inspections. Good
-practice, and worth preserving as the admin surface grows. Two additions worth
-making: log the acting admin's IP, and make audit rows append-only at the DB
-level (revoke `UPDATE`/`DELETE` from the application role).
+Every `/admin/*` route writes an `AdminAuditLog` row including inspections —
+and since the hardening waves the audit row commits **in the same transaction
+as the action** ([routes/admin.ts](../apps/server/src/routes/admin.ts)): a
+crash between action and audit can no longer produce an applied-but-unaudited
+admin action, and a failed action writes no audit row (test: *"ban sets
+bannedAt, revokes every session, and audits; a failed rename writes no audit
+row"*). The one exception is `create-event`, which schedules Redis jobs inside
+its own commit and is audited immediately after — annotated at the call site.
+Two additions still worth making: log the acting admin's IP, and make audit
+rows append-only at the DB level (revoke `UPDATE`/`DELETE` from the
+application role).
 
 ---
 
 ## 10. Information disclosure
 
-### 10.1 Cross-world reads are unscoped — **GAP** (minor)
+### 10.1 Cross-world reads are unscoped — **GAP** (minor, narrowed)
 
-Several read endpoints resolve an entity by id without checking it belongs to the
-caller's world:
-
-- `GET /players/:id` — any player in any world (name, points, villages, alliance,
-  `rimmedCount`, badges).
-- `GET /alliances/:id` — full member roster of any alliance in any world.
-- `GET /events/:id/standings` — standings for any event in any world.
+- `GET /events/:id/standings` — **fixed**: the event's `worldId` is checked
+  against `req.worldId` and mismatches 404 (test: *"standings are world-scoped
+  — cross-world event IDs 404"*).
+- `GET /players/:id` — still any player in any world (name, points, villages,
+  alliance, `rimmedCount`, badges).
+- `GET /alliances/:id` — still the full member roster of any alliance in any
+  world.
 
 Everything exposed is public *within* its world, so the leak is scope, not
 secrecy — but it lets an alt in world A enumerate world B without joining it, and
 it defeats the isolation the rest of the code maintains carefully.
 
-**Fix.** Add `worldId: req.worldId` to each lookup's `where` clause.
+**Fix.** Add the same `worldId === req.worldId` check to the two remaining
+lookups.
 
 ### 10.2 Report contents — **SOLID**
 
 The asymmetry is deliberate and correctly implemented: the defender's battle
 report includes what was sent at them but omits attacker survivors *and* losses,
 specifically because losses would reveal survivors by subtraction
-([handlers.ts:491-501](../apps/server/src/workers/handlers.ts#L491-L501)).
+([handlers.ts:590-604](../apps/server/src/workers/handlers.ts#L590-L604)) —
+and since the hardening waves the defender receives that full report **even
+when the village is captured** (previously only the CONQUEST notice fired,
+which hid the battle math for exactly the battles that mattered most).
 Incoming-attack notifications carry arrival time and attacker name but never
 composition, including in the alliance war-room fan-out.
 
@@ -722,53 +773,56 @@ if (isProtected(attacker) && (kind === "ATTACK" || kind === "SCOUT")) {
 
 ## 12. Remediation plan
 
+Status legend: ✅ shipped · ◐ partially shipped · ☐ open.
+
 ### P0 — before any competitive world runs
 
-| # | Fix | Files |
-|---|---|---|
-| 1 | Block self-attack looting (§3.1) | `services/commands.ts`, `workers/handlers.ts` |
-| 2 | Gate event scoring on contested, non-self battles (§6.1) | `workers/handlers.ts` |
-| 3 | Push limits on `sendResources` + accepted offers, with a `ResourceTransfer` ledger (§3.2) | `services/market.ts`, `schema.prisma`, `config/market.ts` |
-| 4 | `ActionLog` with IP, written from an `onResponse` hook (§4.1) — the prerequisite for all detection | `app.ts`, `schema.prisma` |
-| 5 | `crypto.randomInt` for luck and loyalty rolls; round `luck` in reports (§7.1) | `workers/handlers.ts` |
-| 6 | Redis-backed rate limiting for all three limiters (§8.1) | `app.ts`, `lib/moderation.ts`, `routes/commands.ts` |
+| # | | Fix | Files |
+|---|---|---|---|
+| 1 | ✅ | Block self-attack looting, incl. the mid-flight-capture variant (§3.1) | `services/commands.ts`, `workers/handlers.ts` |
+| 2 | ◐ | Gate event scoring on contested battles (§6.1) — self-attack leg shipped via #1; the `defPower > 0` gate is still open | `workers/handlers.ts` |
+| 3 | ✅ | Push limits on `sendResources` + accepted offers (§3.2) — shipped as the `DIRECT_SEND_DAILY_CAP` pair-cap over `TradeShipment`, not the proposed ledger | `services/market.ts`, `config/market.ts` |
+| 4 | ☐ | `ActionLog` with IP, written from an `onResponse` hook (§4.1) — the prerequisite for all detection | `app.ts`, `schema.prisma` |
+| 5 | ☐ | `crypto.randomInt` for luck and loyalty rolls; round `luck` in reports (§7.1) | `workers/handlers.ts` |
+| 6 | ◐ | Redis-backed rate limiting (§8.1) — HTTP limiter shipped (dedicated fail-fast connection); command/chat/handshake limiters still in-memory | `lib/moderation.ts`, `routes/commands.ts`, `lib/socket.ts` |
 
 ### P1 — before open registration
 
-| # | Fix | Files |
-|---|---|---|
-| 7 | Email verification + disposable-domain denylist (§5.1) | `routes/auth.ts`, `plugins/auth.ts`, `schema.prisma` |
-| 8 | Refresh-token rotation with reuse detection; `change-password`, `logout-all` (§7.2) | `lib/tokens.ts`, `routes/auth.ts`, `schema.prisma` |
-| 9 | `isClean()` on player names, village names, alliance chat (§9.1) | `routes/auth.ts`, `routes/villages.ts`, `routes/community.ts`, `routes/alliances.ts` |
-| 10 | World-chat moderation + mute + player reporting (§9.2) | `routes/admin.ts`, `routes/community.ts`, `schema.prisma` |
-| 11 | Device/IP recording; ban-by-device and ban-by-IP (§5.2) | `schema.prisma`, `routes/admin.ts`, mobile install-id |
-| 12 | Per-player limits on `/map`, `/villages`, `/events`, `/rankings` (§8.2, §8.3) | `routes/misc.ts`, `routes/villages.ts`, `routes/community.ts` |
-| 13 | Socket Redis adapter + periodic re-auth (§7.3) | `lib/socket.ts` |
-| 14 | Push-token validation and uniqueness (§7.4) | `routes/villages.ts` |
-| 15 | Scope cross-world reads by `worldId` (§10.1) | `routes/community.ts`, `routes/alliances.ts` |
+| # | | Fix | Files |
+|---|---|---|---|
+| 7 | ☐ | Email verification + disposable-domain denylist (§5.1) | `routes/auth.ts`, `plugins/auth.ts`, `schema.prisma` |
+| 8 | ◐ | Refresh-token rotation (§7.2) — rotation, logout, logout-everywhere shipped; family reuse-detection and `change-password` still open | `lib/tokens.ts`, `routes/auth.ts`, `schema.prisma` |
+| 9 | ◐ | `isClean()` on names and chat (§9.1) — alliance chat shipped; player/village names still open | `routes/auth.ts`, `routes/villages.ts`, `routes/community.ts` |
+| 10 | ◐ | World-chat moderation (§9.2) — audited admin delete shipped; mute + player reporting still open | `routes/community.ts`, `schema.prisma` |
+| 11 | ☐ | Device/IP recording; ban-by-device and ban-by-IP (§5.2) | `schema.prisma`, `routes/admin.ts`, mobile install-id |
+| 12 | ◐ | Limits on heavy endpoints (§8.2, §8.3) — global 300/min shipped, `/villages` batched; per-route `/map` limit still open | `routes/misc.ts` |
+| 13 | ☐ | Socket Redis adapter + periodic re-auth (§7.3) | `lib/socket.ts` |
+| 14 | ☐ | Push-token validation and uniqueness (§7.4) — dead-token pruning shipped, ownership proof still open | `routes/villages.ts` |
+| 15 | ◐ | Scope cross-world reads by `worldId` (§10.1) — standings shipped; `/players/:id`, `/alliances/:id` still open | `routes/community.ts`, `routes/alliances.ts` |
 
 ### P2 — hardening and long game
 
-| # | Fix |
-|---|---|
-| 16 | Bot-detection queries + nightly review table + `BotScore` (§4.1) |
-| 17 | Daily command budget per player (§4.1) |
-| 18 | Counter-espionage: defending scouts intercept (§4.2) |
-| 19 | Reserve merchants for open offers (§3.3) |
-| 20 | Concurrent-attack cap per attacker→defender pair (§8.4) |
-| 21 | Badge revocation and prize clawback endpoints (§6.2) |
-| 22 | `.strict()` on every Zod schema; stop passing raw bodies to Prisma `data` (§2) |
-| 23 | Gate `SCOUT`/`SUPPORT` on beginner protection, or forfeit-on-use (§11) |
-| 24 | Replace the profanity denylist with a normalized, maintained filter (§9.1) |
-| 25 | Append-only `AdminAuditLog` at the DB grant level; log admin IPs (§9.3) |
-| 26 | Challenge/CAPTCHA flow gated on bot score (§4.1) |
+| # | | Fix |
+|---|---|---|
+| 16 | ☐ | Bot-detection queries + nightly review table + `BotScore` (§4.1) |
+| 17 | ☐ | Daily command budget per player (§4.1) |
+| 18 | ☐ | Counter-espionage: defending scouts intercept (§4.2) |
+| 19 | ✅ | Reserve merchants for open offers (§3.3) — plus a 10-open-offer cap per village |
+| 20 | ☐ | Concurrent-attack cap per attacker→defender pair (§8.4) |
+| 21 | ☐ | Badge revocation and prize clawback endpoints (§6.2) |
+| 22 | ☐ | `.strict()` on every Zod schema; stop passing raw bodies to Prisma `data` (§2) |
+| 23 | ☐ | Gate `SCOUT`/`SUPPORT` on beginner protection, or forfeit-on-use (§11) |
+| 24 | ☐ | Replace the profanity denylist with a normalized, maintained filter (§9.1) |
+| 25 | ☐ | Append-only `AdminAuditLog` at the DB grant level; log admin IPs (§9.3) — same-tx audit atomicity already shipped |
+| 26 | ☐ | Challenge/CAPTCHA flow gated on bot score (§4.1) |
 
 ---
 
 ## 13. Detection queries to build
 
-Once §4.1's `ActionLog` and §3.2's `ResourceTransfer` exist, these are the
-reports that turn an integrity policy into something enforceable. Run nightly.
+Once §4.1's `ActionLog` exists (and with transfer history retained longer than
+the current ~25h shipment window — see §15), these are the reports that turn
+an integrity policy into something enforceable. Run nightly.
 
 1. **Timing regularity** — per player, `stddev_samp` of inter-command gaps over
    the last 500 commands. Low σ with high volume ⇒ script.
@@ -788,6 +842,90 @@ reports that turn an integrity policy into something enforceable. Run nightly.
    sharing or compromise.
 
 None of these should auto-ban. Feed a `BotScore` / review queue, act with a human
-in the loop, and keep the evidence — the reports and audit log already give
-support staff a permanent, auditable record of every battle, which is the one
-piece of forensic infrastructure this codebase already gets right.
+in the loop, and keep the evidence. One caveat that changed since the original
+audit: battle reports are no longer permanent — retention prunes them after 30
+days (§15) — so "keep the evidence" now means copying flagged players'
+relevant rows into a review table before the window closes. The audit log
+remains permanent.
+
+---
+
+## 14. Closed holes ledger
+
+Every economic/integrity exploit closed across the 2026-07/08 hardening waves,
+with the code that closes it and the regression test that keeps it closed.
+Tests live in `apps/server/tests/` unless noted.
+
+| Exploit | Fix | Regression test |
+|---|---|---|
+| Self-attack resource shuttle (§3.1): lossless merchant-free transfers + free LOOT_RACE score | `BAD_TARGET` on own-village ATTACK in `sendCommand()` ([services/commands.ts](../apps/server/src/services/commands.ts)) | *"attacking your own village is rejected (lossless self-farming exploit)"* (`integration.test.ts`) |
+| Mid-flight-capture self-attack (§3.1): wave 2 of a noble train loots your own new village, kills allied support | Attack bounces home without battle; SYSTEM report `"attack-bounced"` ([workers/handlers.ts](../apps/server/src/workers/handlers.ts)) | *"mid-flight self-capture: an attack landing on a village you now own bounces home without a battle"* (`integration.test.ts`) |
+| Unrestricted direct-send pushing (§3.2) | `DIRECT_SEND_DAILY_CAP` 100k/24h per sender→receiver pair; error `PUSHING_CAP` ([services/market.ts](../apps/server/src/services/market.ts)) | *"caps direct sends to another player per rolling 24h; own villages exempt"* (`hardening.integration.test.ts`) |
+| Send-cap race (§3.2): two villages of one sender both slip under the cap | Sender's `Player` row locked before the aggregate | *"PUSHING-CAP RACE: concurrent sends from two villages cannot both slip under the cap"* (`hardening.integration.test.ts`) |
+| Lopsided-offer pushing (§3.2): 3:1-legal offer chains as an uncapped transfer channel | `acceptOffer()` charges the pair's **net** 24h imbalance against the same cap, same lock | code-reviewed + live smoke test; no dedicated regression test yet — worth adding |
+| Merchant over-commit via open offers (§3.3) | `availableMerchants()` reserves OPEN offers; `MAX_OPEN_OFFERS_PER_VILLAGE` = 10 | *"open offers reserve merchants…"*, *"caps open offers per village"* (`hardening.integration.test.ts`) |
+| Conquest support theft (§2): conqueror recalls the old owner's troops stationed elsewhere | Capture deletes stationed-away support, cancels in-flight SUPPORT; loser's points re-summed (`recomputePlayerPoints`) | *"capture detaches the old owner's outbound support (no unit theft) and re-sums their points"* (`integration.test.ts`) |
+| Deletion ghost support: deleted player's stacks persist as unrecallable defense in allies' villages | Deletion removes stationed support + cancels marching SUPPORT **before** barbarianizing ([routes/misc.ts](../apps/server/src/routes/misc.ts)) | *"removes stationed support, cancels marching SUPPORT, and leaves the host's own garrison alone"* (`hardening.integration.test.ts`) |
+| Case-variant name/tag impersonation (§9.1) | DB functional unique indexes on `lower(name)`/`lower(tag)` (migration `ci_unique_names`); admin renames obey `playerNameSchema` | *"registration rejects case-variant duplicates"* (`hardening.integration.test.ts`) |
+| Refresh-token replay / irrevocable sessions (§7.2) | `jti` + `RefreshToken` row deleted on use; logout / logout-everywhere / ban / deletion revoke | *"rotates: a refresh token can be redeemed exactly once"*, *"logout revokes the session; everywhere revokes all sessions"* (`hardening.integration.test.ts`) |
+| Socket handshake rate-limit spoof via `X-Forwarded-For` (§8.1) | Key on the **rightmost** XFF hop, only under `TRUST_PROXY` ([lib/socket.ts](../apps/server/src/lib/socket.ts)) | code-reviewed; no automated test (needs a proxy harness) |
+| Admin action without audit trail (§9.3) | Audit row commits in the same transaction as the action | *"ban sets bannedAt, revokes every session, and audits; a failed rename writes no audit row"* (`hardening.integration.test.ts`) |
+| Build-queue cancel refund arithmetic (§3.4) | already SOLID pre-waves; lock-before-read closes the repricing race | cancel-queue repricing test (`integration.test.ts`) |
+| Griefing battle resolution via a throwing optional step | SAVEPOINT isolation for tutorial rewards and rim respawn | rim/tutorial paths covered by `integration.test.ts`; sweep isolation by *"a throwing command handler does not stop later commands…"* (`reconcile.unit.test.ts`) |
+
+---
+
+## 15. Residual risks
+
+What a determined player can still do, judged from the current code — ranked
+roughly by expected impact.
+
+**Botting is untouched.** Everything in §4 stands: 30 commands/min is a bot's
+budget, not a human's ceiling, and there is still zero behavioural data
+(`ActionLog` remains unbuilt). The hardening waves closed *rule* exploits;
+scripted perfect play remains the dominant unfair advantage available.
+
+**Ally-farming loot — the combat channel around the trade caps.** The send
+cap and offer cap close the *market* transfer channels, but combat looting is
+uncapped by design: attack a **consenting accomplice** whose village holds
+resources and no garrison, and the loot comes home merchant-free — the same
+net transfer §3.2 forbids, at the cost of travel time and the attacker's
+carry capacity. This is open PvP working as intended (farming unwilling
+victims is the genre's core loop), so a hard block is wrong; the answer is
+detection: repeated wins against the same player with near-zero defender
+losses and no retaliation is exactly the *"one-directional resource flow"* /
+*"event-score outlier"* signature of §13 — which currently cannot be run for
+lack of data. Note the anti-pushing cap's own doc-comment calls the
+`TradeShipment` aggregate authoritative for trades only; nothing accounts for
+loot.
+
+**BARB_HUNT farming** (§6.1) — the remaining event HOLE. One spear against an
+empty barbarian still scores +1 per win with zero losses.
+
+**Forensics now have an expiry date.** Reports are pruned at 30 days,
+resolved commands at 7 days, DONE shipments at ~25h (readme §16). The 24h
+caps still work — they only look back 24h — but any *investigation* (pushing
+patterns over a week, a farmed event three weeks ago) loses its evidence on a
+timer. The 30-day report window is flagged for product sign-off; if the
+detection program of §13 ever ships, it must snapshot into its own tables
+rather than assume history exists.
+
+**Standings and rankings are computed live** with no TTL cache (deliberate).
+Integrity-wise this is *good* — nothing cached to poison, nothing stale to
+arbitrage — but it leaves `/rankings` as the cheapest way to spend the
+300/min request budget, and a future caching fix must not introduce a
+window where a conquered village still counts for the old owner (the
+`recomputePlayerPoints` capture fix keeps the underlying totals exact).
+
+**The custom rate limiters still multiply by instance count** (§8.1), the RNG
+is still `Math.random()` (§7.1), registration is still unverified (§5.1), ban
+evasion still costs 30 seconds (§5.2), push tokens still lack ownership proof
+(§7.4), and `/players/:id` / `/alliances/:id` still leak across worlds
+(§10.1). None of these got worse; none are closed.
+
+**Deadlock-retry dependence.** The known ABBA lock-order quirk between
+queue-item handlers and capture paths is *neutralized* — not removed — by the
+now-working `gameTx` deadlock retry (readme §15: the P2010 unwrap). That is a
+deliberate trade: the retry is regression-tested and deadlock victims are
+rare, but anyone adding a new lock path should still follow the canonical
+village → player → alliance order rather than lean on the retry.

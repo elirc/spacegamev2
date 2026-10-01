@@ -1,6 +1,7 @@
 import { Text, View } from "react-native";
 import { useGame } from "../stores/game";
 import { useVillage } from "../api/hooks";
+import { interpolateResources } from "../lib/resources";
 import { colors, RESOURCE_EMOJI, spacing } from "../theme";
 import { useNow } from "./Countdown";
 
@@ -16,14 +17,11 @@ export function ResourceBar() {
 
   if (!village) return null;
 
-  const hoursSince = Math.max(0, (now - new Date(village.resourcesUpdatedAt).getTime()) / 3_600_000);
-  const value = (stored: number, rate: number) =>
-    Math.min(village.capacity, Math.floor(stored + rate * hoursSince));
-
+  const live = interpolateResources(village, now);
   const cells: Array<{ key: "wood" | "clay" | "iron"; amount: number }> = [
-    { key: "wood", amount: value(village.wood, village.rates.wood) },
-    { key: "clay", amount: value(village.clay, village.rates.clay) },
-    { key: "iron", amount: value(village.iron, village.rates.iron) },
+    { key: "wood", amount: live.wood },
+    { key: "clay", amount: live.clay },
+    { key: "iron", amount: live.iron },
   ];
 
   return (

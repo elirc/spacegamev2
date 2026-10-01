@@ -20,7 +20,22 @@ export function initSocket(httpServer: HttpServer) {
 
   io.use(async (socket, next) => {
     try {
-      if (!handshakeAllowed(socket.handshake.address ?? "unknown")) {
+      // Engine.IO's handshake.address is the raw TCP peer — behind a proxy/LB
+      // that is the proxy's IP, collapsing every player into ONE rate-limit
+      // bucket (a 20-connect reconnect storm would lock out the whole world).
+      // Honor X-Forwarded-For only when TRUST_PROXY is set — and take the
+      // RIGHTMOST entry: standard proxies (nginx, ALB) APPEND the peer they
+      // saw to a client-supplied header, so the leftmost value is
+      // attacker-chosen (spoof a fresh IP per connect to bypass the limit, or
+      // a victim's IP to consume their bucket); only the last hop, added by
+      // the proxy we trust, is trustworthy.
+      const forwarded = socket.handshake.headers["x-forwarded-for"];
+      const forwardedStr = Array.isArray(forwarded) ? forwarded[forwarded.length - 1] : forwarded;
+      const clientIp =
+        env.TRUST_PROXY && forwardedStr
+          ? (forwardedStr.split(",").at(-1)?.trim() ?? socket.handshake.address)
+          : socket.handshake.address;
+      if (!handshakeAllowed(clientIp ?? "unknown")) {
         return next(new Error("rate limited"));
       }
       const token =
@@ -28,25 +43,32 @@ export function initSocket(httpServer: HttpServer) {
         (socket.handshake.headers.authorization ?? "").replace(/^Bearer /, "");
       if (!token) return next(new Error("unauthorized"));
       const payload = verifyAccessToken(token);
+      if (payload.sid && !await prisma.session.findFirst({ where: { id: payload.sid, userId: payload.sub, expiresAt: { gt: new Date() } } })) return next(new Error("unauthorized"));
+      // Same ordering as REST auth (plugins/auth.ts pickActivePlayer) — an
+      // unordered fallback could put sockets in a different world's rooms than
+      // the API is serving when lastWorldId is null/stale. One query for
+      // user + players, same as the REST preHandler.
       const user = await prisma.user.findUnique({
         where: { id: payload.sub },
-        select: { lastWorldId: true, bannedAt: true },
+        select: {
+          lastWorldId: true,
+          bannedAt: true,
+          players: {
+            select: { id: true, allianceId: true, worldId: true },
+            orderBy: { protectionUntil: "desc" },
+          },
+        },
       });
       if (!user || user.bannedAt) return next(new Error("unauthorized"));
-      // Same ordering as REST auth (plugins/auth.ts resolveActivePlayer) — an
-      // unordered fallback could put sockets in a different world's rooms than
-      // the API is serving when lastWorldId is null/stale.
-      const players = await prisma.player.findMany({
-        where: { userId: payload.sub },
-        select: { id: true, allianceId: true, worldId: true },
-        orderBy: { protectionUntil: "desc" },
-      });
-      const player =
-        players.find((p) => p.worldId === user.lastWorldId) ?? players[0];
+      const worldId = socket.handshake.auth?.worldId;
+      const player = worldId
+        ? user.players.find((p) => p.worldId === worldId)
+        : user.players.find((p) => p.worldId === user.lastWorldId) ?? user.players[0];
       if (!player) return next(new Error("no player"));
       socket.data.playerId = player.id;
       socket.data.allianceId = player.allianceId;
       socket.data.worldId = player.worldId;
+      socket.data.sessionId = payload.sid;
       next();
     } catch {
       next(new Error("unauthorized"));
@@ -60,6 +82,7 @@ export function initSocket(httpServer: HttpServer) {
       return;
     }
     socket.join(`player:${socket.data.playerId}`);
+    if (socket.data.sessionId) socket.join(`session:${socket.data.sessionId}`);
     if (socket.data.allianceId) socket.join(`alliance:${socket.data.allianceId}`);
     if (socket.data.worldId) socket.join(`world:${socket.data.worldId}`);
   });
@@ -102,4 +125,8 @@ export const refreshAllianceRoom = (
  */
 export const disconnectPlayerSockets = (playerId: string) => {
   io?.in(`player:${playerId}`).disconnectSockets(true);
+};
+
+export const disconnectSessionSockets = (sessionId: string) => {
+  io?.in(`session:${sessionId}`).disconnectSockets(true);
 };

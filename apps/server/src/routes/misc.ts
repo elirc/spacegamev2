@@ -13,6 +13,7 @@ import { isProtected } from "../services/worldgen";
 import { TUTORIAL_STEPS } from "../services/tutorial";
 import { GameError } from "../services/economy";
 import { parse, sendError } from "./helpers";
+import { lockAllianceWorld } from "../services/allianceLock";
 
 export function miscRoutes(app: FastifyInstance) {
   app.addHook("preHandler", authenticate);
@@ -28,7 +29,9 @@ export function miscRoutes(app: FastifyInstance) {
           villages: { select: { id: true, name: true, x: true, y: true, points: true } },
         },
       });
-      const livingNobles = await gameTx((tx) => countLivingNobles(player.id, tx));
+      // snapshot read — no transaction; gameTx here pinned a pool connection
+      // (BEGIN/COMMIT + interactive-tx slot) on a polled endpoint
+      const livingNobles = await countLivingNobles(player.id, prisma);
       return reply.send({
         id: player.id,
         name: player.name,
@@ -234,15 +237,35 @@ export function miscRoutes(app: FastifyInstance) {
   // Account deletion (store requirement, Doc 05 §7; villages → barbarian per Doc 03 §5)
   app.delete("/account", async (req, reply) => {
     try {
-      await gameTx(async (tx) => {
+      const players = await gameTx(async (tx) => {
+        const worlds = await tx.player.findMany({ where: { userId: req.userId }, select: { worldId: true }, orderBy: { worldId: "asc" } });
+        for (const p of worlds) await lockAllianceWorld(tx, p.worldId);
         // Deletion covers EVERY world the user plays in, not just the active
         // one, and anonymizes the public-facing player rows too (profiles and
         // rankings would otherwise keep showing the old name/points forever).
         const players = await tx.player.findMany({
           where: { userId: req.userId },
-          select: { id: true },
+          select: { id: true, allianceId: true, role: true },
         });
         for (const p of players) {
+          // Support stationed in other villages vanishes with the account.
+          // MUST run BEFORE the villages are barbarianized: ownership of a
+          // support stack is derived via supportFromVillage.playerId, so once
+          // playerId is null this filter matches nothing and the stacks would
+          // sit in allies' villages forever as unrecallable ghost defense.
+          await tx.villageUnit.deleteMany({ where: { supportFromVillage: { playerId: p.id } } });
+          // in-flight SUPPORT would recreate such stacks on arrival — cancel;
+          // attacks/returns resolve then disband at the barbarian home village
+          const marchingSupport = await tx.command.findMany({
+            where: { ownerPlayerId: p.id, kind: "SUPPORT", status: "MARCHING" },
+            select: { id: true },
+          });
+          if (marchingSupport.length > 0) {
+            await tx.command.updateMany({
+              where: { id: { in: marchingSupport.map((c) => c.id) } },
+              data: { status: "CANCELLED" },
+            });
+          }
           await tx.village.updateMany({
             where: { playerId: p.id },
             data: { playerId: null },
@@ -251,11 +274,36 @@ export function miscRoutes(app: FastifyInstance) {
             where: { id: p.id },
             data: {
               allianceId: null,
+              role: "MEMBER",
               points: 0,
               name: `Deleted-${p.id.slice(0, 8)}`,
               shareIncomingAttacks: false,
             },
           });
+          // pending invites must not dangle at a deleted player
+          await tx.allianceInvite.deleteMany({ where: { playerId: p.id } });
+          // alliance bookkeeping mirrors the leave route: sole member → disband;
+          // departing leader → promote a successor so the alliance is never
+          // permanently leaderless
+          if (p.allianceId) {
+            const others = await tx.player.findMany({
+              where: { allianceId: p.allianceId },
+              select: { id: true, role: true, points: true },
+            });
+            if (others.length === 0) {
+              await tx.allianceInvite.deleteMany({ where: { allianceId: p.allianceId } });
+              await tx.allianceMessage.deleteMany({ where: { allianceId: p.allianceId } });
+              await tx.alliance.delete({ where: { id: p.allianceId } });
+            } else if (p.role === "LEADER") {
+              const successor = [...others].sort(
+                (a, b) =>
+                  (a.role === "OFFICER" ? 0 : 1) - (b.role === "OFFICER" ? 0 : 1) ||
+                  b.points - a.points ||
+                  a.id.localeCompare(b.id),
+              )[0];
+              await tx.player.update({ where: { id: successor.id }, data: { role: "LEADER" } });
+            }
+          }
         }
         await tx.user.update({
           where: { id: req.userId },
@@ -268,9 +316,12 @@ export function miscRoutes(app: FastifyInstance) {
           },
         });
         await tx.refreshToken.deleteMany({ where: { userId: req.userId } });
+        await tx.session.deleteMany({ where: { userId: req.userId } });
+        await tx.passwordReset.deleteMany({ where: { userId: req.userId } });
+        return players;
       });
-      // the handshake now rejects this user — drop any live sockets too
-      disconnectPlayerSockets(req.playerId);
+      // the handshake now rejects this user — drop live sockets in EVERY world
+      for (const p of players) disconnectPlayerSockets(p.id);
       return reply.send({ ok: true });
     } catch (err) {
       return sendError(reply, err);

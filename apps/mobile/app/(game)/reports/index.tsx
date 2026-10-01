@@ -2,7 +2,7 @@ import { FlatList, Pressable, Text, View } from "react-native";
 import { router } from "expo-router";
 import { useReports } from "../../../src/api/hooks";
 import type { ReportRow } from "../../../src/api/types";
-import { EmptyState } from "../../../src/components/ui";
+import { EmptyState, QueryState } from "../../../src/components/ui";
 import { colors, spacing } from "../../../src/theme";
 
 const typeIcon: Record<string, string> = {
@@ -45,15 +45,19 @@ const title = (r: ReportRow): string => {
 };
 
 export default function ReportsScreen() {
-  const { data, fetchNextPage, hasNextPage } = useReports();
+  const query = useReports();
+  const { data, fetchNextPage, hasNextPage } = query;
   const reports = data?.pages.flatMap((p) => p.reports) ?? [];
+  if (!data) return <QueryState query={query} label="Loading reports…" />;
 
   return (
     <FlatList
       data={reports}
       keyExtractor={(r) => r.id}
       contentContainerStyle={{ padding: spacing.md }}
-      onEndReached={() => hasNextPage && void fetchNextPage()}
+      onEndReached={() => hasNextPage && !query.isFetchingNextPage && void fetchNextPage()}
+      refreshing={query.isRefetching}
+      onRefresh={() => void query.refetch()}
       ListEmptyComponent={
         <EmptyState title="No reports yet" body="Scout a barbarian village to earn your first report." />
       }

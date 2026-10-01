@@ -56,10 +56,13 @@ Trading throughput is gated by **merchants**, not by clicks. Constants kept from
 `availableMerchants(village) = merchantsForLevel(marketLevel) − Σ merchants on any
 non-DONE shipment leg − Σ merchants implied by the village's OPEN offers`.
 
-That last term is a v2 fix: v1 reserved merchants for shipments only, so ten
-full-capacity offers could all be accepted and drive availability negative (audit GAP
-§3.3 — bounded, but wrong). In v2 an open offer reserves its merchants the same way it
-escrows its goods: **commitment reserves capacity**. One rule, both resources.
+That last term was a v2 fix that has since shipped to live v1 (August 2026 waves):
+v1 as audited reserved merchants for shipments only, so ten full-capacity offers could
+all be accepted and drive availability negative (audit GAP §3.3 — bounded, but wrong;
+measured in reproduction: a 6-merchant village with 30 merchants in flight). Now an
+open offer reserves its merchants the same way it escrows its goods — see
+`availableMerchants` in `apps/server/src/services/market.ts`, and §8 for the as-built
+record. **Commitment reserves capacity**: one rule, both resources.
 
 ### 3.2 The three flows, and the escrow pattern
 
@@ -102,8 +105,11 @@ Normative rules:
 **Concept — pushing.** "Pushing" is the genre's term for illegitimate resource transfer
 into one account — from alt accounts (a **Sybil attack**: one human, many identities), from
 quitting friends, or from bought accounts. Left unchecked it decides worlds: the pushed
-player fields armies their economy never earned. v1 capped offers at 3:1 and direct sends
-not at all — the audit called it a HOLE (§3.2) because the standard attack worked in full.
+player fields armies their economy never earned. v1 *as audited* capped offers at 3:1 and
+direct sends not at all — the audit called it a HOLE (§3.2) because the standard attack
+worked in full. (The August 2026 fix waves closed both channels in the live v1 codebase
+with a flat pair cap — §8; v2's scaled-cap design below supersedes it, but the flat cap
+is the working reference for the enforcement mechanics.)
 
 v2's answer has two layers: **hard caps** here (rules a bot cannot argue with) and
 **detection** in [15-security-and-anticheat.md](15-security-and-anticheat.md) (queries over
@@ -142,6 +148,9 @@ the uphill rule additionally pins the classic alt-farm direction by the *sender'
 The v1 HOLE (§3.1): attack your own undefended village, win losslessly, loot it, and the
 `RETURN` hauls the goods home — troops as unlimited merchants, bypassing MARKET capacity,
 ratio caps, and (in v2) §3.3 entirely. Worse, it was the cheapest `LOOT_RACE` score printer.
+(Closed in live v1 by the August 2026 waves for the literal own-village case: rejected at
+send time as `BAD_TARGET`, and bounced without battle at resolution when ownership changed
+mid-flight — §8. The generalized same-economy rule below is still v2 net-new.)
 
 **The v2 rule — the same-economy rule:** loot is **zero** whenever attacker and defender
 belong to the same economy: same user (any two characters' villages), or accounts linked
@@ -388,3 +397,106 @@ lease (R0). New: conservation invariant as a running test, archetype assertions 
 - [ ] Conservation invariant implemented and green in the integration suite and the
       staging chaos run; the six §3.9 archetype assertions wired into CI on rules-config
       changes (D14).
+
+## 8. As-built notes (August 2026): what the live v1 economy enforces today
+
+The fix waves turned several of this doc's "v2 will" statements into "v1 does." The
+mechanics below are verified against `apps/server/src/services/market.ts`,
+`services/events.ts`, and the regression suite (the send cap, its two-village lock
+race, and the shared send↔offer budget in both orders are covered in
+`hardening.integration.test.ts`) — they are the reference implementations v2
+generalizes, and the spec of record until v2 ships.
+
+### 8.1 The direct-send cap, made atomic
+
+Direct sends to **another** player are capped at `DIRECT_SEND_DAILY_CAP = 100 000`
+resources per sender→receiver pair per rolling 24 h (own villages exempt — internal
+logistics is core play). Two mechanics matter beyond the number:
+
+- **The check locks the sender's `Player` row.** The 24 h aggregate spans all of the
+  sender's villages, but each send transaction previously held only its *origin
+  village's* row lock — two sends from two different villages serialized on different
+  locks and could both read 90k/100k and both pass. `sendResources` now takes
+  `SELECT … FOR UPDATE` on the sender's `Player` row (after the village lock — the
+  codebase's canonical village→player lock order) so check-and-insert is atomic per
+  player. This is the §5 lesson in miniature: *a cap over a set of rows needs a lock at
+  the set's level, not the member's.*
+- The aggregate reads `TradeShipment` rows (`kind = "SEND"`, `departedAt` in window),
+  served by the `TradeShipment(fromVillageId, kind, departedAt)` index (migration
+  `perf_indexes_alliance_shipment`); `DONE` shipments are retained 25 h — one hour past
+  the cap's look-back — then pruned by the hourly sweep. Retention and rule windows are
+  coupled on purpose; shortening one breaks the other.
+- A blocked send fails closed with `PUSHING_CAP` and the remaining allowance, matching
+  §3.3's transparency rule (the live code's name for what this doc calls `PUSH_LIMIT`).
+
+### 8.2 The offer net-imbalance rule — the precise spec
+
+Wave 3's game-rule change, and the exact behavior v2's ledger must reproduce. The hole:
+with only sends capped, a pusher posts `3000-for-1000` offers all day, an accomplice
+accepts each one, and every round trip moves 2000 net resources through a channel the
+cap never saw — the 3:1 ratio bounds the *rate* of the laundering, not the total. The
+rule, as implemented in `acceptOffer`:
+
+1. Compute `net = (offerWood+offerClay+offerIron) − (askWood+askClay+askIron)`.
+   `net > 0` flows offerer → acceptor; `net < 0` flows acceptor → offerer.
+2. If `net === 0`, or the two villages belong to the same player, or the offering
+   village is barbarian-owned (no player), **no cap check at all** — balanced trades
+   and internal logistics stay free. This is why the real market is unaffected.
+3. Otherwise identify the paying pair `(fromPlayerId → toPlayerId)` by the sign of
+   `net`, lock the payer's `Player` row (same lock, same order as §8.1 — the two cap
+   checks serialize against each other), and compute the pair's rolling-24 h
+   **pushed total**:
+   `Σ SEND(from→to) + max(0, Σ OFFER(from→to) − Σ OFFER(to→from))`
+   — sends are gross (they are gifts by definition), offer legs are netted per
+   direction (back-and-forth trading cancels out).
+4. Reject with `PUSHING_CAP` if `pushedToday + |net| > DIRECT_SEND_DAILY_CAP` — the
+   **same** 100k cap, and the same formula runs in **both** check sites:
+   `sendResources` also counts `ΣSEND + max(0, netted OFFER legs)`, so the two
+   channels genuinely share one budget regardless of which is used first and
+   closing one cannot reopen the other (the exact "twin channel" mistake §5 lists —
+   an earlier cut of this fix counted offers against sends but not sends against
+   offers, leaving a one-way 2× hole; both directions are now enforced and
+   regression-tested in both orders).
+
+v2 inherits the *shape* — one budget, all channels, net-metered — and swaps the flat
+constant for §3.3's scaled caps and the shipment aggregate for the `resource_transfer`
+ledger.
+
+### 8.3 Self-attack shuttle: closed twice
+
+Send time: `createCommand` rejects `ATTACK` where `target.playerId === playerId` with
+`BAD_TARGET` ("You cannot attack your own village"). Resolution time: an attack landing
+on a village the attacker captured **mid-flight** (the standard noble-train pattern —
+wave 1 captures, wave 2 lands seconds later) bounces home without a battle and files a
+`SYSTEM` report, `kind: "attack-bounced"`; resolving it would have looted the
+attacker's own resources into a cap-free `RETURN` and killed allied support rushed in.
+Both paths are regression-tested. Note the divergence from §3.4's design: live v1
+*rejects/bounces* rather than resolving lootlessly, and covers only literal same-owner —
+the sitter/cluster linkage and the "resolve normally, loot zero" semantics remain v2
+work. When v2 ships the lootless rule, the mid-flight bounce test is the seed case for
+its linkage-at-resolution race test.
+
+### 8.4 Events: transactional boundaries and the prize pipeline
+
+- **`event.start` is one transaction** (`handleEventStart`): the
+  `SCHEDULED → ACTIVE` claim and the `POINTS_SPRINT` baseline snapshot commit
+  together. Pre-fix, a crash between them left the event `ACTIVE` with no baseline
+  rows — a sprint with no participants — and the idempotency check *blocked the retry
+  from repairing it*. The general lesson for R5: an atomic claim makes a handler
+  idempotent only if everything the claim guards commits with it.
+- **Mid-sprint joiners get baselines.** `seedSprintBaselines(tx, worldId, playerId)`
+  runs inside the player-creation transaction on register and world-join; without a
+  baseline row the standings join skips the player and they can never score. Any v2
+  event with a baseline (`POINTS_SPRINT` here) must treat "player created mid-window"
+  as a first-class path, not an edge case.
+- **`event.end` is one transaction**: the `ACTIVE → FINISHED` claim, the 50/30/20
+  prize deposits into each winner's first village (warehouse cap applies), the winner's
+  `PlayerBadge` (`kind = "event:<TYPE>"`), and the per-winner `SYSTEM` reports all
+  commit atomically; pushes and socket emits fire post-commit only. The pre-fix shape —
+  claim outside, payouts after — lost the payouts permanently on a crash after the
+  claim.
+- Standings are computed DB-side (join + sort + `LIMIT` in SQL); the old
+  load-everything-into-JS version made `GET /events` the cheapest DB-amplification
+  DoS in the app. The cadence keeper (`ensureUpcomingEvents`) is still guarded by an
+  in-process flag, not a Redis lease — R0's singleton requirement (§3.5) remains open
+  v1 debt, deliberate until v2.

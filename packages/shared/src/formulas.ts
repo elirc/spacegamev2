@@ -6,10 +6,12 @@ import { LOYALTY_REGEN_PER_HOUR, MAX_LOYALTY } from "./config/conquest";
 // ── Doc 01 §9 — verbatim core formulas ────────────────────────────────────────
 
 export const productionPerHour = (level: number, worldSpeed = 1) =>
-  level === 0 ? 5 : 30 * Math.pow(1.163, level - 1) * worldSpeed;
+  level === 0 ? 5 * worldSpeed : 30 * Math.pow(1.163, level - 1) * worldSpeed;
 
+// level 0 (no warehouse row / destroyed) gets an explicit floor instead of
+// evaluating the curve below its domain
 export const warehouseCapacity = (level: number) =>
-  Math.floor(1000 * Math.pow(1.2294, level - 1));
+  level <= 0 ? 500 : Math.floor(1000 * Math.pow(1.2294, level - 1));
 
 export const farmCapacity = (level: number) => 240 * level;
 

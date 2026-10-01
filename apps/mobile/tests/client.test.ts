@@ -15,10 +15,16 @@ vi.mock("expo-constants", () => ({ default: { expoConfig: { extra: {} } } }));
 import { api, ApiError, tryRefresh } from "../src/api/client";
 import { useSession } from "../src/stores/session";
 
-type MockResponse = { ok: boolean; status: number; json: () => Promise<unknown> };
+type MockResponse = {
+  ok: boolean;
+  status: number;
+  headers: { get: (name: string) => string | null };
+  json: () => Promise<unknown>;
+};
 const res = (status: number, body: unknown = {}): MockResponse => ({
   ok: status >= 200 && status < 300,
   status,
+  headers: { get: () => null }, // real Response always carries headers
   json: async () => body,
 });
 
@@ -32,6 +38,14 @@ beforeEach(() => {
 });
 
 describe("api()", () => {
+  it("sends bodyless actions without a JSON content type and accepts 204", async () => {
+    fetchMock.mockResolvedValueOnce(res(204));
+    expect(await api("/commands/example/cancel", { method: "POST" })).toBeUndefined();
+    const init = fetchMock.mock.calls[0][1]!;
+    expect(init.body).toBeUndefined();
+    expect(new Headers(init.headers).has("content-type")).toBe(false);
+  });
+
   it("sends the bearer token and returns parsed JSON", async () => {
     fetchMock.mockResolvedValueOnce(res(200, { hello: "world" }));
     const out = await api<{ hello: string }>("/me");

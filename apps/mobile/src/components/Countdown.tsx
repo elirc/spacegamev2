@@ -1,18 +1,24 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Text, type TextStyle } from "react-native";
+import { serverNow } from "../api/clock";
 import { colors } from "../theme";
 
 // One timer, many subscribers (Doc 04 §4): a single 1s interval drives every
-// countdown in the app. Client ticks are cosmetic; server timestamps are truth.
+// countdown in the app. Client ticks are cosmetic; server timestamps are truth
+// — including the clock itself: serverNow() corrects for device-clock skew so
+// timers compared against server timestamps don't finish early or late.
 const listeners = new Set<() => void>();
-let nowMs = Date.now();
+let nowMs = serverNow();
 let interval: ReturnType<typeof setInterval> | null = null;
 
 const subscribe = (cb: () => void) => {
   listeners.add(cb);
   if (!interval) {
+    // catch up immediately: nowMs may be stale from before app-background or
+    // a subscriber-free stretch
+    nowMs = serverNow();
     interval = setInterval(() => {
-      nowMs = Date.now();
+      nowMs = serverNow();
       listeners.forEach((l) => l());
     }, 1000);
   }

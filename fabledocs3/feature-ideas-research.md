@@ -9,6 +9,30 @@ regulatory climate. Sources at the end. Read alongside
 
 ---
 
+## Where these ideas went (added 2026-08-13)
+
+This doc did its job — two follow-up docs now take the brainstorm to the
+next altitude, and they are where new discussion should happen:
+
+- **`roadmap-proposals.md`** — nine of the ideas below (morale + night
+  protection, world victory + Hall of Fame, achievements + daily quests,
+  diplomacy + war ledger, the Commander's License, the farm assistant,
+  watchtower/fakes, research + siege tier, shared intel pins) developed
+  into designed proposals: mechanics with numbers on the shared-config
+  scale, server surfaces, anti-abuse notes, T-shirt sizes.
+- **`live-ops-calendar.md`** — Part 2's event taxonomy turned into a
+  concrete 8-week rotating calendar on the existing event engine, with
+  six new event types specced (`ProgressKind` hooks, prize curves on the
+  20k scale, per-type anti-collusion rules).
+
+Context that has shifted since this doc was written: the anti-pushing
+holes it treats as open (direct sends, lopsided offers, self-attack
+shuttling) were **closed** by the August 2026 fix waves — see
+`pm-onboarding.md` §7 — so event and monetization designs can now assume
+a hardened economy layer rather than designing around the leaks.
+
+---
+
 ## Part 0 — What the research says (digest)
 
 **1. The genre's monetization playbook is 20 years old and it works.**

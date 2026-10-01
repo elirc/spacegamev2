@@ -1,0 +1,11 @@
+{
+  "health": 200,
+  "register": 201,
+  "villages": 200,
+  "socketConnected": true,
+  "build": 201,
+  "timberLevelBefore": 1,
+  "timberLevelAfter": 2,
+  "buildCompletedEvent": true,
+  "remainingQueueItems": 0
+}

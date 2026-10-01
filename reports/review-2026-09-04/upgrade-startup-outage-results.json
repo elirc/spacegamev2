@@ -1,0 +1,14 @@
+{
+  "unavailableRedis": true,
+  "actualEntrypoint": "src/index.ts",
+  "health": 200,
+  "readiness": 503,
+  "dependencies": {
+    "ok": false,
+    "dependencies": {
+      "database": true,
+      "scheduler": false
+    }
+  },
+  "bootMs": 4573
+}
