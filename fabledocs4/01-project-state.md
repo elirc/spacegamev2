@@ -116,6 +116,21 @@ sequenceDiagram
     Note over P,R: crash between commit and schedule?<br/>60s reconcile sweep re-adds the job<br/>(deterministic jobId = idempotent;<br/>per-item error isolation — one poisoned<br/>row can't kill the sweep)
 ```
 
+> **Superseded detail (checked against the code on 2026-10-07):** the
+> September review upgrade (migration `20260904120000_review_upgrade`) moved
+> the *worker* side effects onto a transactional outbox. Worker handlers now
+> run inside `effectsTx` (`apps/server/src/lib/outbox.ts:16-29`). That writes
+> the follow-up jobs, emits and pushes as a `GameOutbox` row in the same
+> transaction as the game state. `flushOutbox` (L32-61) then delivers rows
+> with `FOR UPDATE SKIP LOCKED` and deletes each row only after it has been
+> delivered. The reconcile sweep also calls `flushOutbox`
+> (`apps/server/src/reconcile.ts:86`). The "W→R schedule return job
+> (post-commit, best-effort)" arrow above is therefore now at-least-once.
+> Delivery happens *inside* the flush transaction, before the row is deleted,
+> so a failed delete or commit re-sends the emits and pushes. HTTP routes still
+> follow commit-then-schedule (for example `routes/villages.ts:242` and
+> `routes/commands.ts:67`) and rely on the 60 s sweep.
+
 Battle ordering: same-tick commands resolve in `(arrivesAt, departedAt,
 id)` order; per-village ordering holds at any worker concurrency via
 due-list walking + row locks. Bench: 1,000-attack wave drain measured by
